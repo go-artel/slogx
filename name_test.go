@@ -1,0 +1,155 @@
+package slogx
+
+import (
+	"bytes"
+	"context"
+	"log/slog"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestNamedStampLogger(t *testing.T) {
+	var buf bytes.Buffer
+	log := Named(slog.New(slog.NewJSONHandler(&buf, nil)), "gateway")
+
+	log.InfoContext(t.Context(), "hello")
+
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "gateway", got["logger"])
+}
+
+func TestNamedChainsSegments(t *testing.T) {
+	var buf bytes.Buffer
+	log := Named(slog.New(slog.NewJSONHandler(&buf, nil)), "gateway")
+	sub := Named(log, "isapi")
+
+	sub.InfoContext(t.Context(), "hello")
+
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "gateway.isapi", got["logger"], "nested Named extends the parent name")
+}
+
+func TestNamedChainSurvivesWith(t *testing.T) {
+	var buf bytes.Buffer
+	log := Named(slog.New(slog.NewJSONHandler(&buf, nil)), "gateway").With(slog.String("device", "cam-1"))
+	sub := Named(log, "isapi")
+
+	sub.InfoContext(t.Context(), "hello")
+
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "gateway.isapi", got["logger"])
+	assert.Equal(t, "cam-1", got["device"])
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"logger"`)), "logger must appear once")
+}
+
+func TestNamedEmptyNameReturnsBase(t *testing.T) {
+	base := slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil))
+	assert.Same(t, base, Named(base, ""))
+}
+
+func TestNamedNilBaseDoesNotPanic(t *testing.T) {
+	log := Named(nil, "gateway")
+	require.NotNil(t, log)
+	log.InfoContext(t.Context(), "discarded")
+}
+
+func TestNamedChainsThroughUnwrappingDecorator(t *testing.T) {
+	var buf bytes.Buffer
+	gw := Named(slog.New(slog.NewJSONHandler(&buf, nil)), "gateway")
+	// NewHandler exposes Unwrap, so Named can read the parent name through it.
+	wrapped := slog.New(NewHandler(gw.Handler()))
+	sub := Named(wrapped, "isapi")
+
+	sub.InfoContext(t.Context(), "hello")
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"logger"`)), "logger must appear once")
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "gateway.isapi", got["logger"], "chaining sees through Unwrap-aware decorators")
+}
+
+type opaqueHandler struct{ next slog.Handler }
+
+func (o opaqueHandler) Enabled(ctx context.Context, l slog.Level) bool {
+	return o.next.Enabled(ctx, l)
+}
+
+func (o opaqueHandler) Handle(ctx context.Context, r slog.Record) error {
+	return o.next.Handle(ctx, r)
+}
+
+func (o opaqueHandler) WithAttrs(a []slog.Attr) slog.Handler {
+	return opaqueHandler{next: o.next.WithAttrs(a)}
+}
+
+func (o opaqueHandler) WithGroup(n string) slog.Handler {
+	return opaqueHandler{next: o.next.WithGroup(n)}
+}
+
+func TestNamedThroughOpaqueDecoratorNoDuplicate(t *testing.T) {
+	var buf bytes.Buffer
+	gw := Named(slog.New(slog.NewJSONHandler(&buf, nil)), "gateway")
+	wrapped := slog.New(opaqueHandler{next: gw.Handler()})
+	sub := Named(wrapped, "isapi")
+
+	sub.InfoContext(t.Context(), "hello")
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"logger"`)),
+		"the inner stamp must defer to the outer one instead of duplicating the key")
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "isapi", got["logger"], "an opaque decorator hides the parent name; the outer stamp wins")
+}
+
+func TestNamedCallSiteLoggerAttrWins(t *testing.T) {
+	var buf bytes.Buffer
+	log := Named(slog.New(slog.NewJSONHandler(&buf, nil)), "gateway")
+
+	log.InfoContext(t.Context(), "hello", slog.String("logger", "explicit"))
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"logger"`)))
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "explicit", got["logger"])
+}
+
+func TestNamedOverNilUnwrappingHandler(t *testing.T) {
+	var buf bytes.Buffer
+	// The base exposes Unwrap but yields nil, so findName walks off the end and
+	// reports no parent name — the outer name stamps alone.
+	base := slog.New(nilUnwrapHandler{Handler: slog.NewJSONHandler(&buf, nil)})
+	log := Named(base, "gateway")
+
+	log.InfoContext(t.Context(), "hello")
+
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "gateway", got["logger"])
+}
+
+func TestNamedWithGroupNestsNameInGroup(t *testing.T) {
+	var buf bytes.Buffer
+	log := Named(slog.New(slog.NewJSONHandler(&buf, nil)), "gateway").WithGroup("http")
+
+	log.InfoContext(t.Context(), "hello", slog.String("path", "/v1"))
+
+	got := decodeLine(t, buf.Bytes())
+	http, ok := got["http"].(map[string]any)
+	require.True(t, ok, "the open group must be present")
+	assert.Equal(t, "gateway", http["logger"], "the name is appended at Handle time, inside the open group")
+	assert.Equal(t, "/v1", http["path"])
+}
+
+func TestNamedOverContextHandlerNoDuplicate(t *testing.T) {
+	var buf bytes.Buffer
+	log := Named(slog.New(NewHandler(slog.NewJSONHandler(&buf, nil))), "gateway")
+
+	ctx := ContextWithAttrs(t.Context(), slog.String("request_id", "abc"))
+	// With must see the context-aware *Handler through the Named decorator and
+	// return the logger unchanged — otherwise request_id is emitted twice.
+	With(log, ctx).InfoContext(ctx, "hello")
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"request_id"`)), "ctx attr must appear once through Named+With")
+
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "gateway", got["logger"])
+	assert.Equal(t, "abc", got["request_id"])
+}

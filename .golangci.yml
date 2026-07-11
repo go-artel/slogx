@@ -1,0 +1,115 @@
+# $schema: https://golangci-lint.run/jsonschema/golangci.jsonschema.json
+
+version: "2"
+run:
+  modules-download-mode: readonly
+issues:
+  max-same-issues: 0
+  max-issues-per-linter: 0
+linters:
+  enable:
+    - bodyclose
+    - copyloopvar
+    - durationcheck
+    - errname
+    - errorlint
+    - fatcontext
+    - gocheckcompilerdirectives
+    - gochecknoglobals
+    - gochecknoinits
+    - gocritic
+    - gocyclo
+    - gosec
+    - intrange
+    - lll
+    - makezero
+    - misspell
+    - modernize
+    - nakedret
+    - nestif
+    - nilerr
+    - noctx
+    - nolintlint
+    - perfsprint
+    - prealloc
+    - revive
+    - testifylint
+    - unconvert
+    - usestdlibvars
+    - usetesting
+    - wastedassign
+    - whitespace
+    - wsl_v5
+  settings:
+    errcheck:
+      check-type-assertions: true
+      check-blank: true
+    gocritic:
+      disabled-checks:
+        - hugeParam
+        - rangeValCopy
+        - singleCaseSwitch
+        - paramTypeCombine
+      enabled-tags:
+        - performance
+        - style
+        - diagnostic
+        - opinionated
+    gocyclo:
+      min-complexity: 15
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+      allow-unused: true
+    usetesting:
+      context-background: true
+      context-todo: true
+    wsl_v5:
+      allow-first-in-block: true
+      allow-whole-block: false
+      branch-max-lines: 2
+      disable:
+        - decl
+        - defer
+        - expr
+        - for
+        - go
+        - if
+        - leading-whitespace
+        - range
+        - select
+        - send
+        - switch
+        - trailing-whitespace
+        - type-switch
+  exclusions:
+    generated: lax
+    rules:
+      - linters:
+          - revive
+        path: _test\.go
+        text: unused-parameter
+      - linters:
+          - bodyclose
+          - errcheck
+          - gochecknoglobals
+          - gocyclo
+          - gosec
+          - lll
+          - nestif
+          - noctx
+          - prealloc
+          - usestdlibvars
+          - wsl_v5
+        path: _test\.go
+formatters:
+  enable:
+    - gofmt
+    - gofumpt
+  settings:
+    gofmt:
+      rewrite-rules:
+        - pattern: interface{}
+          replacement: any
+  exclusions:
+    generated: lax

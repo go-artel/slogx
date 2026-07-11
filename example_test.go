@@ -1,0 +1,86 @@
+package slogx_test
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"os"
+
+	"github.com/go-artel/slogx"
+)
+
+// stdoutHandler returns a JSON handler with the time attribute dropped, so
+// example output is deterministic.
+func stdoutHandler() slog.Handler {
+	return slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			if len(groups) == 0 && a.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+
+			return a
+		},
+	})
+}
+
+func ExampleNewHandler() {
+	log := slog.New(slogx.NewHandler(stdoutHandler()))
+
+	ctx := slogx.ContextWithAttrs(context.Background(), slog.String("request_id", "abc"))
+	log.InfoContext(ctx, "handled")
+	// Output: {"level":"INFO","msg":"handled","request_id":"abc"}
+}
+
+func ExampleWith() {
+	// The base logger's handler is not context-aware; With binds the
+	// context-accumulated attributes at the call site instead.
+	log := slog.New(stdoutHandler())
+
+	ctx := slogx.ContextWithAttrs(context.Background(), slog.String("request_id", "abc"))
+	slogx.With(log, ctx).LogAttrs(ctx, slog.LevelInfo, "handled")
+	// Output: {"level":"INFO","msg":"handled","request_id":"abc"}
+}
+
+func ExampleNamed() {
+	log := slogx.Named(slog.New(stdoutHandler()), "gateway")
+	sub := slogx.Named(log, "isapi")
+
+	sub.Info("connected")
+	// Output: {"level":"INFO","msg":"connected","logger":"gateway.isapi"}
+}
+
+func ExampleWithCodec() {
+	type userID uint64
+
+	log := slog.New(slogx.NewHandler(stdoutHandler(),
+		slogx.WithCodec(func(id userID) slog.Value {
+			return slog.Uint64Value(uint64(id))
+		})))
+
+	log.Info("seen", slog.Any("user", userID(42)))
+	// Output: {"level":"INFO","msg":"seen","user":42}
+}
+
+func ExampleWithRedact() {
+	log := slog.New(slogx.NewHandler(stdoutHandler(), slogx.WithRedact("password")))
+
+	log.Info("login", slog.String("user", "bob"), slog.String("password", "hunter2"))
+	// Output: {"level":"INFO","msg":"login","user":"bob","password":"***"}
+}
+
+func ExampleSecret() {
+	log := slog.New(stdoutHandler())
+
+	log.Info("login", slog.Any("password", slogx.Secret("hunter2")))
+	// Output: {"level":"INFO","msg":"login","password":"***"}
+}
+
+func ExampleError() {
+	log := slog.New(stdoutHandler())
+
+	log.Info("failed", slogx.Error(errors.New("boom")))
+	log.Info("fine", slogx.Error(nil))
+	// Output:
+	// {"level":"INFO","msg":"failed","error":"boom"}
+	// {"level":"INFO","msg":"fine"}
+}

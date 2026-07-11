@@ -1,0 +1,16 @@
+.PHONY: test
+test:
+	go test -race -count=1 ./...
+
+.PHONY: lint
+lint:
+	golangci-lint run ./...
+
+.PHONY: lint-fix
+lint-fix:
+	golangci-lint run --fix ./...
+
+.PHONY: coverage
+coverage:
+	go test -race -covermode=atomic -coverprofile=coverage.out ./...
+	go tool cover -func coverage.out | tail -n 1
