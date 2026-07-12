@@ -143,13 +143,34 @@ func TestNamedOverContextHandlerNoDuplicate(t *testing.T) {
 	log := Named(slog.New(NewHandler(slog.NewJSONHandler(&buf, nil))), "gateway")
 
 	ctx := ContextWithAttrs(t.Context(), slog.String("request_id", "abc"))
-	// With must see the context-aware *Handler through the Named decorator and
-	// return the logger unchanged — otherwise request_id is emitted twice.
-	With(log, ctx).InfoContext(ctx, "hello")
+	log.InfoContext(ctx, "hello")
 
-	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"request_id"`)), "ctx attr must appear once through Named+With")
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"request_id"`)), "ctx attr must appear once through Named over Handler")
 
 	got := decodeLine(t, buf.Bytes())
 	assert.Equal(t, "gateway", got["logger"])
 	assert.Equal(t, "abc", got["request_id"])
 }
+
+func TestNamedOverSelfUnwrappingHandlerTerminates(t *testing.T) {
+	var buf bytes.Buffer
+	base := slog.New(selfUnwrapHandler{Handler: slog.NewJSONHandler(&buf, nil)})
+
+	log := Named(base, "gateway") // findName must not loop forever
+	log.InfoContext(t.Context(), "hello")
+
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "gateway", got["logger"])
+}
+
+// nilUnwrapHandler exposes Unwrap but reports no wrapped handler, exercising
+// the chain walk terminating when Unwrap yields nil.
+type nilUnwrapHandler struct{ slog.Handler }
+
+func (nilUnwrapHandler) Unwrap() slog.Handler { return nil }
+
+// selfUnwrapHandler reports itself as the wrapped handler, exercising the
+// chain walk terminating on a self-referencing decorator.
+type selfUnwrapHandler struct{ slog.Handler }
+
+func (s selfUnwrapHandler) Unwrap() slog.Handler { return s }

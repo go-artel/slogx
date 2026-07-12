@@ -2,9 +2,9 @@
 // attributes and attribute rewriting, depending only on the standard library.
 //
 // Context attributes: ContextWithAttrs carries slog.Attr values in a
-// context.Context and Handler (or With, at the call site) enriches log records
-// with them, so cross-cutting fields (request_id, trace_id, ...) attach to
-// every log line without threading them through every call. WithExtractor
+// context.Context and Handler enriches log records with them, so cross-cutting
+// fields (request_id, trace_id, ...) attach to every log line without
+// threading them through every call. WithExtractor
 // pulls attributes from other context sources — an OpenTelemetry span, a
 // request-scoped principal — via a caller-supplied function, keeping those
 // dependencies out of slogx.

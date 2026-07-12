@@ -107,7 +107,7 @@ func (h *nameHandler) WithGroup(name string) slog.Handler {
 	return &nameHandler{next: h.next.WithGroup(name), name: h.name}
 }
 
-// Unwrap returns the wrapped handler, letting With see through the decorator
+// Unwrap returns the wrapped handler, letting decorator-aware lookups see through it
 // to a context-aware *Handler underneath.
 func (h *nameHandler) Unwrap() slog.Handler {
 	return h.next

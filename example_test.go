@@ -31,16 +31,6 @@ func ExampleNewHandler() {
 	// Output: {"level":"INFO","msg":"handled","request_id":"abc"}
 }
 
-func ExampleWith() {
-	// The base logger's handler is not context-aware; With binds the
-	// context-accumulated attributes at the call site instead.
-	log := slog.New(stdoutHandler())
-
-	ctx := slogx.ContextWithAttrs(context.Background(), slog.String("request_id", "abc"))
-	slogx.With(log, ctx).LogAttrs(ctx, slog.LevelInfo, "handled")
-	// Output: {"level":"INFO","msg":"handled","request_id":"abc"}
-}
-
 func ExampleWithExtractor() {
 	// A stand-in for a tracing extractor: it reads a value that some other
 	// layer put into the context under its own key.

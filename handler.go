@@ -14,7 +14,7 @@ import (
 // extractors (WithExtractor) pull attributes from other context sources like
 // an active trace span, and per-type codecs (WithCodec) with key redaction
 // (WithRedact) rewrite every attribute — logged, context-carried, extracted,
-// or bound via With.
+// or bound via Logger.With.
 //
 // Wrap the root handler of the chain: context attributes are appended at
 // Handle time, so they land wherever the wrapped handler currently writes
@@ -146,8 +146,8 @@ func (h *Handler) WithGroup(name string) slog.Handler {
 	return &Handler{next: h.next.WithGroup(name), cfg: h.cfg}
 }
 
-// Unwrap returns the wrapped handler, letting decorator-aware helpers (With,
-// Named) see through this handler to the ones underneath.
+// Unwrap returns the wrapped handler, letting decorator-aware lookups (like
+// Named's chain walk) see through this handler to the ones underneath.
 func (h *Handler) Unwrap() slog.Handler {
 	return h.next
 }

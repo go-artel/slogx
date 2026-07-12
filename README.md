@@ -98,26 +98,12 @@ Context attributes are appended at `Handle` time, so after `WithGroup` they nest
 open group rather than at the top level — on grouped loggers that need them at the root, pass the
 group as an explicit `slog.Group(...)` attr instead of `WithGroup`.
 
-### Call-site enrichment — `With`
-
-Binds `ContextAttrs(ctx)` as fixed fields for a logger whose handler is not context-aware — use
-it when you receive an arbitrary `*slog.Logger` you don't own.
+This is the one mechanism there is — there is no call-site variant to choose or combine. A logger
+you received from elsewhere becomes context-aware the same way:
 
 ```go
-func handle(ctx context.Context, log *slog.Logger) {
-	slogx.With(log, ctx).LogAttrs(ctx, slog.LevelInfo, "handled")
-}
+log = slog.New(slogx.NewHandler(log.Handler()))
 ```
-
-When `base` already carries a `*Handler` (installed via `NewHandler`), `With` returns `base`
-unchanged so the attributes are not emitted twice.
-
-Pick **one** mechanism per logger: install `NewHandler` when you own the handler chain, or call
-`With` at the log site when you receive an arbitrary `*slog.Logger`. Combining both on the same
-logger is safe — `With` defers to the handler — so a context-aware logger can flow into a library
-that calls `With` without duplicating keys. Detection sees through decorators that expose the
-wrapped handler via an `Unwrap() slog.Handler` method; an opaque third-party decorator over the
-handler hides it, and the attributes are then emitted twice.
 
 ### Context extractors — `WithExtractor`
 
