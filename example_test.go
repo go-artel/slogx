@@ -41,6 +41,26 @@ func ExampleWith() {
 	// Output: {"level":"INFO","msg":"handled","request_id":"abc"}
 }
 
+func ExampleWithExtractor() {
+	// A stand-in for a tracing extractor: it reads a value that some other
+	// layer put into the context under its own key.
+	type requestKey struct{}
+	extract := func(ctx context.Context) []slog.Attr {
+		id, ok := ctx.Value(requestKey{}).(string)
+		if !ok {
+			return nil
+		}
+
+		return []slog.Attr{slog.String("request_id", id)}
+	}
+
+	log := slog.New(slogx.NewHandler(stdoutHandler(), slogx.WithExtractor(extract)))
+
+	ctx := context.WithValue(context.Background(), requestKey{}, "abc")
+	log.InfoContext(ctx, "handled")
+	// Output: {"level":"INFO","msg":"handled","request_id":"abc"}
+}
+
 func ExampleNamed() {
 	log := slogx.Named(slog.New(stdoutHandler()), "gateway")
 	sub := slogx.Named(log, "isapi")

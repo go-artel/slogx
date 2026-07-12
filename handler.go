@@ -4,14 +4,17 @@ import (
 	"context"
 	"log/slog"
 	"reflect"
+	"slices"
 )
 
 // Handler wraps another slog.Handler and, on every record, appends the
 // attributes accumulated in the record's context via ContextWithAttrs. This
 // enriches application logs with cross-cutting fields (request_id, trace_id,
-// ...) without the call site naming them. Options add attribute rewriting on
-// top: per-type codecs (WithCodec) and key redaction (WithRedact) run over
-// every attribute — logged, context-carried, or bound via With.
+// ...) without the call site naming them. Options add more on top: context
+// extractors (WithExtractor) pull attributes from other context sources like
+// an active trace span, and per-type codecs (WithCodec) with key redaction
+// (WithRedact) rewrite every attribute — logged, context-carried, extracted,
+// or bound via With.
 //
 // Wrap the root handler of the chain: context attributes are appended at
 // Handle time, so they land wherever the wrapped handler currently writes
@@ -44,12 +47,12 @@ func (h *Handler) Enabled(ctx context.Context, level slog.Level) bool {
 	return h.next.Enabled(ctx, level)
 }
 
-// Handle appends the context-accumulated attributes to the record, applies
-// the configured codecs and redaction, and delegates to the wrapped handler.
-// A context attribute whose key the record already carries is skipped: the
-// explicit call-site value wins over the context-carried one.
+// Handle appends the context-accumulated and extracted attributes to the
+// record, applies the configured codecs and redaction, and delegates to the
+// wrapped handler. A context attribute whose key the record already carries
+// is skipped: the explicit call-site value wins over the context-carried one.
 func (h *Handler) Handle(ctx context.Context, rec slog.Record) error {
-	ctxAttrs := notShadowed(contextAttrs(ctx), rec)
+	ctxAttrs := notShadowed(h.enrich(ctx), rec)
 
 	if h.cfg.active() {
 		out := slog.NewRecord(rec.Time, rec.Level, rec.Message, rec.PC)
@@ -73,6 +76,29 @@ func (h *Handler) Handle(ctx context.Context, rec slog.Record) error {
 	rec.AddAttrs(ctxAttrs...)
 
 	return h.next.Handle(ctx, rec)
+}
+
+// enrich merges the context-accumulated attributes with the extractor
+// outputs. On a key conflict the extractor value wins: extract reads the
+// context at Handle time, so its value is fresher than one stamped earlier.
+// The stored context slice is never appended to in place — it may be shared
+// across goroutines.
+func (h *Handler) enrich(ctx context.Context) []slog.Attr {
+	attrs := contextAttrs(ctx)
+	if len(h.cfg.extractors) == 0 {
+		return attrs
+	}
+
+	var extracted []slog.Attr
+	for _, extract := range h.cfg.extractors {
+		extracted = append(extracted, extract(ctx)...)
+	}
+
+	if len(extracted) == 0 {
+		return attrs
+	}
+
+	return deduplicateAttrsByLast(slices.Concat(attrs, extracted))
 }
 
 // notShadowed returns the context attributes whose keys the record does not

@@ -119,6 +119,37 @@ that calls `With` without duplicating keys. Detection sees through decorators th
 wrapped handler via an `Unwrap() slog.Handler` method; an opaque third-party decorator over the
 handler hides it, and the attributes are then emitted twice.
 
+### Context extractors — `WithExtractor`
+
+`ContextWithAttrs` covers values *you* stamp into the context. `WithExtractor` covers values that
+already live there under someone else's key — an OpenTelemetry span, a request-scoped principal.
+The handler calls the extractor on every record and appends whatever it returns, so correlation
+fields attach to every log line with no middleware stamping and no call-site discipline. `slogx`
+stays dependency-free: the extractor closes over the dependency in **your** module.
+
+```go
+log := slog.New(slogx.NewHandler(base, slogx.WithExtractor(traceFields)))
+
+// traceFields lives in your module — the otel import stays there.
+func traceFields(ctx context.Context) []slog.Attr {
+	sc := trace.SpanContextFromContext(ctx)
+	if !sc.IsValid() {
+		return nil
+	}
+
+	return []slog.Attr{
+		slog.String("trace_id", sc.TraceID().String()),
+		slog.String("span_id", sc.SpanID().String()),
+	}
+}
+```
+
+Precedence on a key conflict: an explicit call-site attribute wins, then the extractor (it reads
+the context at `Handle` time, so its value is fresher than a stamped one), then
+`ContextWithAttrs`-accumulated attributes; an extractor registered later wins over an earlier
+one. A single key is emitted either way — never a duplicate. Redaction and codecs apply to
+extracted attributes like to any others.
+
 ### Error attribute — `Error`
 
 Puts an error under the conventional `"error"` key. A nil error yields the zero `Attr`, which

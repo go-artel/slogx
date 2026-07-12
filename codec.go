@@ -1,6 +1,7 @@
 package slogx
 
 import (
+	"context"
 	"log/slog"
 	"reflect"
 )
@@ -9,8 +10,9 @@ import (
 type Option func(*config)
 
 type config struct {
-	codecs map[reflect.Type]func(any) slog.Value
-	redact map[string]struct{}
+	codecs     map[reflect.Type]func(any) slog.Value
+	redact     map[string]struct{}
+	extractors []func(context.Context) []slog.Attr
 }
 
 func (c *config) active() bool {
