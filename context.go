@@ -12,7 +12,9 @@ const ctxKeyAttrs ctxKey = iota
 
 // ContextWithAttrs returns a new context with the given attributes appended to
 // the ones already carried by ctx. When a key repeats, the last occurrence
-// wins, so a later layer overrides an earlier value under the same name.
+// wins, so a later layer overrides an earlier value under the same name; the
+// survivor keeps its later position, so an override also moves the key toward
+// the end of the output order.
 func ContextWithAttrs(ctx context.Context, attrs ...slog.Attr) context.Context {
 	ctxAttrs, _ := ctx.Value(ctxKeyAttrs).([]slog.Attr) //nolint:errcheck // absent value yields a nil slice
 	deduped := deduplicateAttrsByLast(slices.Concat(ctxAttrs, attrs))
@@ -20,7 +22,9 @@ func ContextWithAttrs(ctx context.Context, attrs ...slog.Attr) context.Context {
 	return context.WithValue(ctx, ctxKeyAttrs, deduped)
 }
 
-// ContextAttrs returns a copy of the attributes carried by ctx.
+// ContextAttrs returns a copy of the attributes carried by ctx. The copy is
+// top-level: the slice is fresh, the attribute values — group members
+// included — are shared with the context.
 func ContextAttrs(ctx context.Context) []slog.Attr {
 	return slices.Clone(contextAttrs(ctx))
 }

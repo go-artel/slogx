@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"time"
 
 	"github.com/go-artel/slogx"
 )
@@ -69,6 +70,18 @@ func ExampleWithCodec() {
 
 	log.Info("seen", slog.Any("user", userID(42)))
 	// Output: {"level":"INFO","msg":"seen","user":42}
+}
+
+func ExampleWithCodec_nativeKind() {
+	// time.Duration reaches a handler as slog.KindDuration, not as its dynamic
+	// type; the codec matches the kind, so every duration renders through it.
+	log := slog.New(slogx.NewHandler(stdoutHandler(),
+		slogx.WithCodec(func(d time.Duration) slog.Value {
+			return slog.StringValue(d.String())
+		})))
+
+	log.Info("done", slog.Duration("elapsed", 1500*time.Millisecond))
+	// Output: {"level":"INFO","msg":"done","elapsed":"1.5s"}
 }
 
 func ExampleWithRedact() {

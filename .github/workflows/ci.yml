@@ -26,6 +26,11 @@ jobs:
       - name: test
         run: go test -race -count=1 -covermode=atomic -coverprofile=profile.cov ./...
 
+      # alloc_test.go is excluded under -race: instrumentation allocates and
+      # breaks the budgets, so the allocation gates run uninstrumented.
+      - name: test allocation budgets
+        run: go test -count=1 -run 'TestHandleAllocs' .
+
       - name: submit coverage
         if: matrix.go == 'stable'
         continue-on-error: true

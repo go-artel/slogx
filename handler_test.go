@@ -2,10 +2,12 @@ package slogx
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log/slog"
 	"maps"
 	"strconv"
+	"sync"
 	"testing"
 	"testing/slogtest"
 	"time"
@@ -111,6 +113,22 @@ func TestHandlerCallSiteWinsOverContext(t *testing.T) {
 	assert.Equal(t, "acme", got["tenant"], "non-colliding context attrs still appended")
 }
 
+func TestHandlerShadowsMultipleContextAttrs(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil)))
+
+	ctx := ContextWithAttrs(t.Context(),
+		slog.String("first", "ctx"), slog.String("keep", "ctx"), slog.String("last", "ctx"))
+	log.InfoContext(ctx, "m", slog.String("first", "call"), slog.String("last", "call"))
+
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "call", got["first"])
+	assert.Equal(t, "call", got["last"])
+	assert.Equal(t, "ctx", got["keep"], "the attr between two shadowed ones survives")
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"first"`)))
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"last"`)))
+}
+
 func TestHandlerCallSiteWinsOverContextWithOptions(t *testing.T) {
 	var buf bytes.Buffer
 	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil), WithRedact("secret")))
@@ -121,6 +139,81 @@ func TestHandlerCallSiteWinsOverContextWithOptions(t *testing.T) {
 	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"request_id"`)), "no duplicate keys on the options path")
 	got := decodeLine(t, buf.Bytes())
 	assert.Equal(t, "call", got["request_id"])
+}
+
+func TestHandlerBoundAttrShadowsContextAttr(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil))).
+		With(slog.String("request_id", "bound"))
+
+	ctx := ContextWithAttrs(t.Context(),
+		slog.String("request_id", "ctx"), slog.String("tenant", "acme"))
+	log.InfoContext(ctx, "hello")
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"request_id"`)), "no duplicate keys")
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "bound", got["request_id"], "a Logger.With-bound attr wins over context")
+	assert.Equal(t, "acme", got["tenant"], "non-colliding context attrs still appended")
+}
+
+func TestHandlerBoundAttrShadowsContextAttrWithOptions(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil), WithRedact("unused"))).
+		With(slog.String("request_id", "bound"))
+
+	ctx := ContextWithAttrs(t.Context(), slog.String("request_id", "ctx"))
+	log.InfoContext(ctx, "hello")
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"request_id"`)), "no duplicate keys on the rebuild path")
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "bound", got["request_id"])
+}
+
+func TestHandlerBoundInlineGroupMemberShadowsContextAttr(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil))).
+		With(slog.Group("", slog.String("request_id", "bound")))
+
+	ctx := ContextWithAttrs(t.Context(), slog.String("request_id", "ctx"))
+	log.InfoContext(ctx, "hello")
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"request_id"`)),
+		"inline-group members land at the top level and shadow like direct bindings")
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "bound", got["request_id"])
+}
+
+func TestHandlerBoundAttrAfterGroupShadowsContextAttr(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil))).
+		WithGroup("req").With(slog.String("request_id", "bound"))
+
+	ctx := ContextWithAttrs(t.Context(), slog.String("request_id", "ctx"))
+	log.InfoContext(ctx, "hello")
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"request_id"`)),
+		"ctx attrs land inside the open group, where the bound key lives too")
+	got := decodeLine(t, buf.Bytes())
+	group, ok := got["req"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "bound", group["request_id"])
+}
+
+func TestHandlerBoundAttrBeforeGroupDoesNotShadow(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil))).
+		With(slog.String("request_id", "bound")).WithGroup("req")
+
+	ctx := ContextWithAttrs(t.Context(), slog.String("request_id", "ctx"))
+	log.InfoContext(ctx, "hello", slog.String("path", "/v1"))
+
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "bound", got["request_id"], "the pre-group binding stays at the top level")
+	group, ok := got["req"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "ctx", group["request_id"],
+		"inside the group the ctx attr is a different qualified key — it must not be dropped")
+	assert.Equal(t, "/v1", group["path"])
 }
 
 func TestHandlerEnabledDelegates(t *testing.T) {
@@ -157,6 +250,52 @@ func TestHandlerSlogtestCompliance(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestHandlerConcurrentHandleWithExtractor(t *testing.T) {
+	sink, rec := logtest.New()
+	log := slog.New(NewHandler(sink.Handler(), WithExtractor(spanFields)))
+
+	// The dedup-spare-capacity shape again: dropping two duplicates leaves the
+	// stored slice with room for both extracted attrs, so an enrich that
+	// appended in place would write them under every goroutine's feet.
+	ctx := ContextWithAttrs(t.Context(),
+		slog.String("tenant", "first"), slog.String("tenant", "mid"), slog.String("tenant", "acme"))
+	ctx = context.WithValue(ctx, spanKey{}, "abc")
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 100 {
+				log.InfoContext(ctx, "hit")
+			}
+		}()
+	}
+	wg.Wait()
+
+	require.Equal(t, 800, rec.Len())
+	for _, e := range rec.All() {
+		assert.Equal(t, "acme", e.Attrs["tenant"])
+		assert.Equal(t, "abc", e.Attrs["trace_id"])
+	}
+}
+
+func TestNewHandlerPanicsOnNilNext(t *testing.T) {
+	assert.PanicsWithValue(t, "slogx: NewHandler: nil next handler", func() {
+		NewHandler(nil)
+	}, "construction must fail loudly instead of the first log call panicking with a bare nil deref")
+}
+
+func TestHandlerWithGroupEmptyNameReturnsReceiver(t *testing.T) {
+	h := NewHandler(slog.DiscardHandler)
+	assert.Same(t, h, h.WithGroup(""), "the slog.Handler contract: an empty group name returns the receiver")
+}
+
+func TestHandlerWithAttrsEmptyReturnsReceiver(t *testing.T) {
+	h := NewHandler(slog.DiscardHandler)
+	assert.Same(t, h, h.WithAttrs(nil), "binding nothing must not build a new handler chain")
 }
 
 func decodeLine(t *testing.T, line []byte) map[string]any {

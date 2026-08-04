@@ -107,6 +107,59 @@ func TestWithExtractorRedactionApplies(t *testing.T) {
 	assert.NotContains(t, buf.String(), "s3cr3t")
 }
 
+func TestWithExtractorDropsZeroAttr(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil),
+		WithExtractor(func(context.Context) []slog.Attr {
+			return []slog.Attr{
+				slog.Group("", slog.String("inline", "x")),
+				{},
+				slog.String("trace_id", "abc"),
+			}
+		})))
+
+	log.InfoContext(t.Context(), "hello")
+
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "abc", got["trace_id"])
+	assert.Equal(t, "x", got["inline"], "inline-group members land at the top level")
+	assert.NotContains(t, got, "", "a zero Attr adds nothing")
+}
+
+func TestWithExtractorLastValueWinsWithinResult(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil),
+		WithExtractor(func(context.Context) []slog.Attr {
+			return []slog.Attr{slog.String("attempt", "first"), slog.String("attempt", "second")}
+		})))
+
+	log.InfoContext(t.Context(), "hello")
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"attempt"`)), "no duplicate key")
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "second", got["attempt"])
+}
+
+func TestWithExtractorBoundAttrWins(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil), WithExtractor(spanFields))).
+		With(slog.String("trace_id", "bound"))
+
+	ctx := context.WithValue(t.Context(), spanKey{}, "extracted")
+	log.InfoContext(ctx, "hello")
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"trace_id"`)), "no duplicate key")
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "bound", got["trace_id"], "a Logger.With-bound attr wins over the extractor")
+	assert.Equal(t, "extracted-span", got["span_id"], "non-colliding extracted attrs still appended")
+}
+
+func TestWithExtractorPanicsOnNilFunc(t *testing.T) {
+	assert.PanicsWithValue(t, "slogx: WithExtractor: nil extract function", func() {
+		WithExtractor(nil)
+	}, "a nil extractor must fail at construction, not at the first Handle")
+}
+
 func TestWithExtractorDoesNotMutateContextAttrs(t *testing.T) {
 	var buf bytes.Buffer
 	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil), WithExtractor(spanFields)))

@@ -15,10 +15,10 @@ const nameKey = "logger"
 // that expose the wrapped handler via an Unwrap() slog.Handler method (like
 // the one NewHandler returns); an opaque decorator hides the parent name, in
 // which case the outer name alone is stamped — never a duplicate key. A record
-// already carrying a "logger" attribute — from an outer Named logger or an
-// explicit call-site attr — is passed through unstamped, so the outermost
-// name wins. An empty name returns base unchanged; a nil base yields a logger
-// that discards.
+// already carrying a "logger" attribute — from an outer Named logger, an
+// explicit call-site attr, or one bound via Logger.With — is passed through
+// unstamped, so the explicit or outermost name wins. An empty name returns
+// base unchanged; a nil base yields a logger that discards.
 //
 // Call Named before WithGroup: like context attributes, the logger
 // attribute is appended at Handle time and nests inside an open group.
@@ -34,7 +34,7 @@ func Named(base *slog.Logger, name string) *slog.Logger {
 	h := base.Handler()
 	if nh, ok := h.(*nameHandler); ok {
 		// Extend the outermost stamp in place instead of stacking a second one.
-		return slog.New(&nameHandler{next: nh.next, name: nh.name + "." + name})
+		return slog.New(&nameHandler{next: nh.next, name: nh.name + "." + name, stamped: nh.stamped})
 	}
 
 	if parent := findName(h); parent != "" {
@@ -45,9 +45,10 @@ func Named(base *slog.Logger, name string) *slog.Logger {
 }
 
 // findName walks the decorator chain via Unwrap and returns the accumulated
-// component name, or "" when no nameHandler is reachable.
+// component name, or "" when no nameHandler is reachable. The walk is depth
+// capped so a cyclic Unwrap chain cannot loop it forever.
 func findName(h slog.Handler) string {
-	for {
+	for range 100 {
 		if nh, ok := h.(*nameHandler); ok {
 			return nh.name
 		}
@@ -64,6 +65,8 @@ func findName(h slog.Handler) string {
 
 		h = next
 	}
+
+	return ""
 }
 
 var _ slog.Handler = (*nameHandler)(nil)
@@ -74,6 +77,9 @@ var _ slog.Handler = (*nameHandler)(nil)
 type nameHandler struct {
 	next slog.Handler
 	name string
+	// stamped notes a "logger" attr bound via WithAttrs in the current group
+	// scope: the output already carries the key, Handle must not add another.
+	stamped bool
 }
 
 func (h *nameHandler) Enabled(ctx context.Context, level slog.Level) bool {
@@ -82,13 +88,16 @@ func (h *nameHandler) Enabled(ctx context.Context, level slog.Level) bool {
 
 func (h *nameHandler) Handle(ctx context.Context, rec slog.Record) error {
 	// A record already stamped — by an outer Named logger the chain walk could
-	// not see, or by an explicit call-site attr — passes through unchanged, so
-	// the outermost name wins instead of duplicating the key.
-	stamped := false
-	rec.Attrs(func(a slog.Attr) bool {
-		stamped = a.Key == nameKey
-		return !stamped
-	})
+	// not see, an explicit call-site attr, or a Logger.With-bound attr — passes
+	// through unchanged, so the explicit or outermost name wins instead of
+	// duplicating the key.
+	stamped := h.stamped
+	if !stamped {
+		rec.Attrs(func(a slog.Attr) bool {
+			stamped = a.Key == nameKey
+			return !stamped
+		})
+	}
 	if stamped {
 		return h.next.Handle(ctx, rec)
 	}
@@ -100,10 +109,36 @@ func (h *nameHandler) Handle(ctx context.Context, rec slog.Record) error {
 }
 
 func (h *nameHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return &nameHandler{next: h.next.WithAttrs(attrs), name: h.name}
+	if len(attrs) == 0 {
+		return h
+	}
+
+	return &nameHandler{next: h.next.WithAttrs(attrs), name: h.name, stamped: h.stamped || bindsKey(attrs, nameKey)}
 }
 
+// bindsKey reports whether attrs carries key, looking through inline
+// (empty-key) groups whose members land at the same level.
+func bindsKey(attrs []slog.Attr, key string) bool {
+	for _, a := range attrs {
+		if a.Key == key {
+			return true
+		}
+
+		if a.Key == "" && a.Value.Kind() == slog.KindGroup && bindsKey(a.Value.Group(), key) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// WithGroup resets the stamped note: the Handle-time stamp lands inside the
+// new group, where a previously bound "logger" attr does not live.
 func (h *nameHandler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return h
+	}
+
 	return &nameHandler{next: h.next.WithGroup(name), name: h.name}
 }
 

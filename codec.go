@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"reflect"
+	"time"
 )
 
 // Option configures a Handler returned by NewHandler.
@@ -11,24 +12,41 @@ type Option func(*config)
 
 type config struct {
 	codecs     map[reflect.Type]func(any) slog.Value
+	kindCodecs map[slog.Kind]func(slog.Value) slog.Value
 	redact     map[string]struct{}
 	extractors []func(context.Context) []slog.Attr
 }
 
 func (c *config) active() bool {
-	return len(c.codecs) != 0 || len(c.redact) != 0
+	return len(c.codecs) != 0 || len(c.kindCodecs) != 0 || len(c.redact) != 0
 }
 
-// WithCodec registers a rendering for values of type T, applied whenever an
-// attribute carries exactly that dynamic type (no interface or assignability
-// matching). It gives foreign types — those that cannot implement
-// slog.LogValuer themselves — a canonical log shape at one place instead of at
-// every call site. A type's own LogValuer wins: values are resolved before
-// codecs run, so a codec only sees values that did not render themselves.
+// WithCodec registers a rendering for values of type T. It gives foreign
+// types — those that cannot implement slog.LogValuer themselves — a canonical
+// log shape at one place instead of at every call site.
 //
-// WithCodec panics when T is an interface type: a dynamic type never equals
-// an interface, so such a codec could never fire and would be silently dead
-// configuration.
+// For a type slog stores as KindAny the codec fires whenever an attribute
+// carries exactly that dynamic type (no interface or assignability matching),
+// and the type's own LogValuer wins: values are resolved before codecs run, so
+// a type codec only sees values that did not render themselves.
+//
+// For the seven types slog stores under a dedicated kind — string, bool,
+// int64, uint64, float64, time.Time, time.Duration — the codec matches that
+// kind instead, since the dynamic type is gone by the time a handler runs. It
+// therefore sees every value slog converts into the kind: WithCodec[int64]
+// fires for an int attr, and a string codec fires for a LogValuer that
+// rendered itself to a string.
+//
+// A codec's output is final: it is resolved and redaction reaches inside it,
+// but no codec runs on it again — so a codec can emit a group carrying its
+// own input type (a duration as {human, ns}, say) without recursing forever.
+// A later WithCodec for the same type — or the same kind — replaces the
+// earlier one.
+//
+// WithCodec panics when T could never match an attribute: an interface type (a
+// dynamic type never equals an interface) or a type slog converts to another
+// before a handler runs (int, float32, []slog.Attr, slog.Value, ...). All
+// would otherwise be silently dead configuration.
 func WithCodec[T any](encode func(T) slog.Value) Option {
 	t := reflect.TypeFor[T]()
 	if t.Kind() == reflect.Interface {
@@ -36,11 +54,71 @@ func WithCodec[T any](encode func(T) slog.Value) Option {
 			"an interface never matches an attribute's dynamic type")
 	}
 
+	if kind, codec, ok := kindCodec(encode); ok {
+		return func(c *config) {
+			c.kindCodecs[kind] = codec
+		}
+	}
+
+	if converted := convertedType(t); converted != "" {
+		panic("slogx: WithCodec[" + t.String() + "]: slog stores " + t.String() +
+			" as " + converted + "; register WithCodec[" + converted + "]")
+	}
+
+	switch t {
+	case reflect.TypeFor[[]slog.Attr]():
+		panic("slogx: WithCodec[[]slog.Attr]: slog stores []slog.Attr as a group; a codec never matches a group")
+	case reflect.TypeFor[slog.Value]():
+		panic("slogx: WithCodec[slog.Value]: slog stores a slog.Value as the value it wraps; " +
+			"register the wrapped type instead")
+	}
+
 	return func(c *config) {
 		c.codecs[t] = func(v any) slog.Value {
 			return encode(v.(T)) //nolint:errcheck // the map key guarantees the dynamic type
 		}
 	}
+}
+
+// kindCodec adapts encode to the dedicated slog.Kind its input type is stored
+// under, or reports that T is an ordinary KindAny type.
+func kindCodec(encode any) (slog.Kind, func(slog.Value) slog.Value, bool) {
+	switch enc := encode.(type) {
+	case func(string) slog.Value:
+		return slog.KindString, func(v slog.Value) slog.Value { return enc(v.String()) }, true
+	case func(bool) slog.Value:
+		return slog.KindBool, func(v slog.Value) slog.Value { return enc(v.Bool()) }, true
+	case func(int64) slog.Value:
+		return slog.KindInt64, func(v slog.Value) slog.Value { return enc(v.Int64()) }, true
+	case func(uint64) slog.Value:
+		return slog.KindUint64, func(v slog.Value) slog.Value { return enc(v.Uint64()) }, true
+	case func(float64) slog.Value:
+		return slog.KindFloat64, func(v slog.Value) slog.Value { return enc(v.Float64()) }, true
+	case func(time.Time) slog.Value:
+		return slog.KindTime, func(v slog.Value) slog.Value { return enc(v.Time()) }, true
+	case func(time.Duration) slog.Value:
+		return slog.KindDuration, func(v slog.Value) slog.Value { return enc(v.Duration()) }, true
+	}
+
+	return 0, nil, false
+}
+
+// convertedType names the type slog.AnyValue widens t into before a handler
+// runs — an attribute never carries t itself, so a codec for it is dead — or
+// "" when t reaches handlers unconverted. Exact types only: a defined type
+// (type userID int32) is not widened and stays a valid codec target.
+func convertedType(t reflect.Type) string {
+	switch t {
+	case reflect.TypeFor[int](), reflect.TypeFor[int8](), reflect.TypeFor[int16](), reflect.TypeFor[int32]():
+		return "int64"
+	case reflect.TypeFor[uint](), reflect.TypeFor[uint8](), reflect.TypeFor[uint16](),
+		reflect.TypeFor[uint32](), reflect.TypeFor[uintptr]():
+		return "uint64"
+	case reflect.TypeFor[float32]():
+		return "float64"
+	}
+
+	return ""
 }
 
 // WithRedact masks the value of every attribute whose key matches one of keys
@@ -74,6 +152,14 @@ func (secretValue) LogValue() slog.Value {
 // Values are resolved before matching, and group values (including those a
 // LogValuer or codec produced) recurse so redaction reaches any nesting depth.
 func (c *config) apply(a slog.Attr) slog.Attr {
+	return c.applyAttr(a, true)
+}
+
+// applyAttr is apply with codec matching switchable off. Once a codec fires,
+// its whole output subtree is finalized with encode false — resolved and
+// redacted, never re-encoded — so a codec emitting a group that carries its
+// own input type (or kind) cannot recurse forever.
+func (c *config) applyAttr(a slog.Attr, encode bool) slog.Attr {
 	if _, ok := c.redact[a.Key]; ok {
 		a.Value = slog.StringValue("***")
 
@@ -82,12 +168,15 @@ func (c *config) apply(a slog.Attr) slog.Attr {
 
 	a.Value = a.Value.Resolve()
 
-	if a.Value.Kind() == slog.KindAny {
-		if encode, ok := c.codecs[reflect.TypeOf(a.Value.Any())]; ok {
-			// A codec runs once per attribute: its output is resolved and
-			// redacted below but never re-encoded, so a codec emitting its own
-			// input type cannot loop.
-			a.Value = encode(a.Value.Any()).Resolve()
+	if encode {
+		if kind := a.Value.Kind(); kind == slog.KindAny {
+			if enc, ok := c.codecs[reflect.TypeOf(a.Value.Any())]; ok {
+				a.Value = enc(a.Value.Any()).Resolve()
+				encode = false
+			}
+		} else if enc, ok := c.kindCodecs[kind]; ok {
+			a.Value = enc(a.Value).Resolve()
+			encode = false
 		}
 	}
 
@@ -96,7 +185,7 @@ func (c *config) apply(a slog.Attr) slog.Attr {
 		applied := make([]slog.Attr, len(members))
 
 		for i, m := range members {
-			applied[i] = c.apply(m)
+			applied[i] = c.applyAttr(m, encode)
 		}
 
 		a.Value = slog.GroupValue(applied...)

@@ -2,6 +2,7 @@ package slogx
 
 import (
 	"log/slog"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -73,6 +74,32 @@ func TestContextWithAttrsDoesNotMutateParent(t *testing.T) {
 
 func TestContextAttrsOnEmptyContext(t *testing.T) {
 	assert.Empty(t, ContextAttrs(t.Context()))
+}
+
+func TestContextWithAttrsConcurrentDerivation(t *testing.T) {
+	// The parent's stored slice must keep cap > len for this test to bite:
+	// dedup drops the duplicate key, leaving spare capacity that an in-place
+	// append would write into — under every sibling goroutine's feet.
+	parent := ContextWithAttrs(t.Context(),
+		slog.String("tenant", "first"), slog.String("tenant", "acme"))
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range 100 {
+				child := ContextWithAttrs(parent, slog.Int("worker", i*1000+j))
+				attrs := ContextAttrs(child)
+				assert.Equal(t, "tenant", attrs[0].Key)
+				assert.Equal(t, "worker", attrs[1].Key)
+			}
+		}()
+	}
+	wg.Wait()
+
+	assert.Equal(t, []slog.Attr{slog.String("tenant", "acme")}, ContextAttrs(parent),
+		"concurrent derivation must never mutate the shared parent")
 }
 
 func TestContextWithAttrsMultipleLayers(t *testing.T) {

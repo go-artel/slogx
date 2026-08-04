@@ -11,7 +11,9 @@ import (
 )
 
 // Entry is a single recorded log record. Attrs holds the record's attributes
-// resolved into a nested map (a group attr becomes a nested map).
+// resolved into a nested map (a group attr becomes a nested map). Duplicate
+// keys at one level collapse to the last value, as a map cannot represent
+// them; assert on rendered output where duplicates themselves matter.
 type Entry struct {
 	Time    time.Time
 	Level   slog.Level
@@ -54,13 +56,35 @@ func (r *Recorder) add(e Entry) {
 	r.entries = append(r.entries, e)
 }
 
-// All returns a copy of every recorded entry in emission order.
+// All returns a copy of every recorded entry in emission order. The Attrs
+// maps — nested group maps included — are copied per call, so a test may
+// reshape a returned entry without corrupting the recorder; the attribute
+// values themselves are shared.
 func (r *Recorder) All() []Entry {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	out := make([]Entry, len(r.entries))
-	copy(out, r.entries)
+	for i, e := range r.entries {
+		e.Attrs = cloneAttrs(e.Attrs)
+		out[i] = e
+	}
+
+	return out
+}
+
+// cloneAttrs copies an entry's attribute map, recursing into group maps.
+func cloneAttrs(attrs map[string]any) map[string]any {
+	out := make(map[string]any, len(attrs))
+	for k, v := range attrs {
+		if group, ok := v.(map[string]any); ok {
+			out[k] = cloneAttrs(group)
+
+			continue
+		}
+
+		out[k] = v
+	}
 
 	return out
 }
@@ -180,12 +204,12 @@ func (h *handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 		return h
 	}
 
-	// Resolve now, once: the handler contract passes WithAttrs-bound LogValuers
-	// resolved at binding time, not re-resolved on every Handle.
+	// Resolve now, once — group members included: the handler contract passes
+	// WithAttrs-bound LogValuers resolved at binding time, not re-resolved on
+	// every Handle.
 	resolved := make([]slog.Attr, len(attrs))
 	for i, a := range attrs {
-		a.Value = a.Value.Resolve()
-		resolved[i] = a
+		resolved[i] = resolveAttr(a)
 	}
 
 	return &handler{
@@ -201,6 +225,22 @@ func (h *handler) WithGroup(name string) slog.Handler {
 	}
 
 	return &handler{rec: h.rec, level: h.level, goas: append(h.goas[:len(h.goas):len(h.goas)], groupOrAttrs{group: name})}
+}
+
+// resolveAttr resolves a's value and, for a group, its members recursively.
+func resolveAttr(a slog.Attr) slog.Attr {
+	a.Value = a.Value.Resolve()
+	if a.Value.Kind() == slog.KindGroup {
+		members := a.Value.Group()
+		resolved := make([]slog.Attr, len(members))
+		for i, m := range members {
+			resolved[i] = resolveAttr(m)
+		}
+
+		a.Value = slog.GroupValue(resolved...)
+	}
+
+	return a
 }
 
 // addAttr resolves a and writes it into the map dst returns, reporting whether

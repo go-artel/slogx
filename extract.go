@@ -14,10 +14,13 @@ import (
 //
 // Extractors run after the ContextWithAttrs-accumulated attributes and win
 // key conflicts: extract reads the context at Handle time, so its value is
-// fresher than one stamped earlier. An explicit call-site attribute still
-// wins over both, and an extractor registered later wins over an earlier one.
-// Returning nil or an empty slice adds nothing. Redaction and codecs apply to
-// extracted attributes like to any others.
+// fresher than one stamped earlier. An explicit attribute — call-site or
+// Logger.With-bound — still wins over both, and an extractor registered later
+// wins over an earlier one. Returning nil or an empty slice adds nothing.
+// Redaction and codecs apply to extracted attributes like to any others.
+//
+// The handler calls extract at Handle time on whichever goroutine logs; an
+// extractor that touches shared state must be safe for concurrent use.
 //
 //	log := slog.New(slogx.NewHandler(base, slogx.WithExtractor(traceFields)))
 //
@@ -34,6 +37,10 @@ import (
 //		}
 //	}
 func WithExtractor(extract func(context.Context) []slog.Attr) Option {
+	if extract == nil {
+		panic("slogx: WithExtractor: nil extract function")
+	}
+
 	return func(c *config) {
 		c.extractors = append(c.extractors, extract)
 	}

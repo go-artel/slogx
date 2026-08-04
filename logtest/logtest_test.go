@@ -3,6 +3,7 @@ package logtest_test
 import (
 	"log/slog"
 	"maps"
+	"sync"
 	"testing"
 	"testing/slogtest"
 
@@ -204,6 +205,74 @@ func TestRecorderElidesNamedGroupWithNoEffectiveMembers(t *testing.T) {
 
 	_, ok := rec.All()[0].Attr("outer")
 	assert.False(t, ok, "a named group whose members all produce nothing must be elided")
+}
+
+func TestRecorderConcurrentUse(t *testing.T) {
+	log, rec := logtest.New()
+
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range 100 {
+				log.Info("m", slog.Int("n", i*1000+j))
+			}
+		}()
+	}
+	// A goroutine mutating returned entries and another filtering must not
+	// race or observe each other — All hands out isolated copies.
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			if entries := rec.All(); len(entries) > 0 {
+				delete(entries[0].Attrs, "n")
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			rec.FilterAttr("n", int64(1))
+		}
+	}()
+	wg.Wait()
+
+	assert.Equal(t, 400, rec.Len())
+}
+
+func TestRecorderAllReturnsIsolatedCopies(t *testing.T) {
+	log, rec := logtest.New()
+
+	log.Info("m", slog.String("request_id", "abc"), slog.Group("http", slog.String("path", "/v1")))
+
+	first := rec.All()
+	delete(first[0].Attrs, "request_id")
+	group, ok := first[0].Attrs["http"].(map[string]any)
+	require.True(t, ok)
+	delete(group, "path")
+
+	entry := rec.All()[0]
+	assert.Equal(t, "abc", entry.Attrs["request_id"], "mutating a returned entry must not corrupt the recorder")
+	http, ok := entry.Attrs["http"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "/v1", http["path"], "nested group maps are copies too")
+}
+
+func TestWithAttrsResolvesGroupMembersOnce(t *testing.T) {
+	n := 0
+	log, rec := logtest.New()
+
+	l := log.With(slog.Group("g", slog.Any("n", counterValuer{n: &n})))
+	l.Info("a")
+	l.Info("b")
+
+	all := rec.All()
+	first, _ := all[0].Attr("g")
+	second, _ := all[1].Attr("g")
+	assert.Equal(t, first, second, "a LogValuer nested in a bound group resolves once at binding time")
+	assert.Equal(t, 1, n)
 }
 
 func TestWithAttrsResolvesOnce(t *testing.T) {

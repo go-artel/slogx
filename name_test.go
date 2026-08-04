@@ -112,6 +112,40 @@ func TestNamedCallSiteLoggerAttrWins(t *testing.T) {
 	assert.Equal(t, "explicit", got["logger"])
 }
 
+func TestNamedBoundLoggerAttrWins(t *testing.T) {
+	var buf bytes.Buffer
+	log := Named(slog.New(slog.NewJSONHandler(&buf, nil)), "gateway").
+		With(slog.String("logger", "explicit"))
+
+	log.InfoContext(t.Context(), "hello")
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"logger"`)), "logger must appear once")
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "explicit", got["logger"], "an explicitly bound logger attr wins over the stamp")
+}
+
+func TestNamedBoundInlineGroupLoggerAttrWins(t *testing.T) {
+	var buf bytes.Buffer
+	log := Named(slog.New(slog.NewJSONHandler(&buf, nil)), "gateway").
+		With(slog.Group("", slog.String("logger", "explicit")))
+
+	log.InfoContext(t.Context(), "hello")
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"logger"`)),
+		"an inline-group member lands at the top level and suppresses the stamp too")
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "explicit", got["logger"])
+}
+
+func TestNamedHandlerUnwrapExposesWrapped(t *testing.T) {
+	inner := slog.NewJSONHandler(&bytes.Buffer{}, nil)
+	h := Named(slog.New(inner), "gateway").Handler()
+
+	u, ok := h.(interface{ Unwrap() slog.Handler })
+	require.True(t, ok, "nameHandler participates in the decorator-visibility protocol")
+	assert.Same(t, inner, u.Unwrap())
+}
+
 func TestNamedOverNilUnwrappingHandler(t *testing.T) {
 	var buf bytes.Buffer
 	// The base exposes Unwrap but yields nil, so findName walks off the end and
@@ -163,6 +197,29 @@ func TestNamedOverSelfUnwrappingHandlerTerminates(t *testing.T) {
 	assert.Equal(t, "gateway", got["logger"])
 }
 
+func TestNamedOverUnwrapCycleTerminates(t *testing.T) {
+	var buf bytes.Buffer
+	a := &cycleHandler{Handler: slog.NewJSONHandler(&buf, nil)}
+	b := &cycleHandler{Handler: slog.NewJSONHandler(&buf, nil)}
+	a.next, b.next = b, a
+
+	log := Named(slog.New(a), "gateway") // findName must not loop forever
+	log.InfoContext(t.Context(), "hello")
+
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "gateway", got["logger"])
+}
+
+func TestNamedHandlerWithGroupEmptyNameReturnsReceiver(t *testing.T) {
+	h := Named(slog.New(slog.DiscardHandler), "gateway").Handler()
+	assert.Same(t, h, h.WithGroup(""), "the slog.Handler contract: an empty group name returns the receiver")
+}
+
+func TestNamedHandlerWithAttrsEmptyReturnsReceiver(t *testing.T) {
+	h := Named(slog.New(slog.DiscardHandler), "gateway").Handler()
+	assert.Same(t, h, h.WithAttrs(nil), "binding nothing must not build a new handler chain")
+}
+
 // nilUnwrapHandler exposes Unwrap but reports no wrapped handler, exercising
 // the chain walk terminating when Unwrap yields nil.
 type nilUnwrapHandler struct{ slog.Handler }
@@ -174,3 +231,12 @@ func (nilUnwrapHandler) Unwrap() slog.Handler { return nil }
 type selfUnwrapHandler struct{ slog.Handler }
 
 func (s selfUnwrapHandler) Unwrap() slog.Handler { return s }
+
+// cycleHandler unwraps to another handler; two referencing each other form an
+// Unwrap cycle the direct self-reference guard cannot see.
+type cycleHandler struct {
+	slog.Handler
+	next slog.Handler
+}
+
+func (c *cycleHandler) Unwrap() slog.Handler { return c.next }

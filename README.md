@@ -19,9 +19,9 @@ them through every call.
 - **Not a logging framework.** `slogx` adds the few pieces `log/slog` left out and stops there.
   You keep writing `log.InfoContext(ctx, ...)` — there is nothing new to learn at the call site.
 - **Plain `*slog.Logger` everywhere.** No wrapper type to thread through your code and no
-  interface to depend on: every helper takes and returns the stdlib logger, so `slogx` composes
-  with any handler and slips into an existing codebase one call site at a time — and back out
-  just as easily.
+  interface to depend on: `slogx` is a handler decorator plus a few helpers over the stdlib
+  logger, so it composes with any handler and slips into an existing codebase one call site at a
+  time — and back out just as easily.
 - **Zero dependencies.** The library imports only the standard library (`testify` is test-only),
   so it adds nothing to your dependency tree and nothing to audit.
 - **Honors the `slog.Handler` contract.** Values are resolved, empty groups elided, zero attrs
@@ -92,7 +92,10 @@ log.InfoContext(ctx, "handled") // {...,"msg":"handled","request_id":"abc"}
 ```
 
 When a call-site attribute and a context attribute share a key, the explicit call-site value
-wins — the context-carried one is skipped, never emitted as a duplicate key.
+wins — the context-carried one is skipped, never emitted as a duplicate key. Attributes bound
+with `Logger.With` on the wrapped logger shadow the same way. (Attributes bound to the inner
+handler *before* `slogx.NewHandler` wrapped it are invisible to this check — wrap first, bind
+after.)
 
 Context attributes are appended at `Handle` time, so after `WithGroup` they nest **inside** the
 open group rather than at the top level — on grouped loggers that need them at the root, pass the
@@ -130,11 +133,11 @@ func traceFields(ctx context.Context) []slog.Attr {
 }
 ```
 
-Precedence on a key conflict: an explicit call-site attribute wins, then the extractor (it reads
-the context at `Handle` time, so its value is fresher than a stamped one), then
-`ContextWithAttrs`-accumulated attributes; an extractor registered later wins over an earlier
-one. A single key is emitted either way — never a duplicate. Redaction and codecs apply to
-extracted attributes like to any others.
+Precedence on a key conflict: an explicit attribute (call-site or bound via `Logger.With`) wins,
+then the extractor (it reads the context at `Handle` time, so its value is fresher than a
+stamped one), then `ContextWithAttrs`-accumulated attributes; an extractor registered later wins
+over an earlier one. A single key is emitted either way — never a duplicate. Redaction and
+codecs apply to extracted attributes like to any others.
 
 ### Error attribute — `Error`
 
@@ -163,7 +166,8 @@ isapi.Info("connected")                // ...,"logger":"gateway.isapi"
 Chaining sees through decorators exposing `Unwrap() slog.Handler` (like the one `NewHandler`
 returns). Under an opaque decorator the parent name is unreadable — the outer name alone is
 stamped, never a duplicate key — and a record already carrying a `logger` attribute (from an
-outer `Named` logger or an explicit call-site attr) passes through unstamped.
+outer `Named` logger, an explicit call-site attr, or one bound via `Logger.With`) passes through
+unstamped.
 
 Call `Named` before `WithGroup` — the attribute is appended at `Handle` time and nests inside an
 open group.
@@ -171,10 +175,21 @@ open group.
 ### Rendering foreign types — `WithCodec`
 
 Registers a rendering for a foreign type (one that cannot implement `slog.LogValuer` itself),
-applied wherever an attribute carries exactly that dynamic type — logged, context-carried, bound
-via `With`, or nested in a group. A type's own `LogValuer` always wins. Configure per handler;
-there is no global registry. Registering an interface type panics — a dynamic type never equals
-an interface, so such a codec could never fire.
+applied wherever an attribute carries that type — logged, context-carried, bound via `With`, or
+nested in a group. A type's own `LogValuer` wins over its codec. Configure per handler; there is
+no global registry.
+
+Matching depends on how `slog` stores the type. A type stored as `KindAny` matches by exact
+dynamic type (no interface or assignability matching). The seven types with a dedicated kind —
+`string`, `bool`, `int64`, `uint64`, `float64`, `time.Time`, `time.Duration` — match by kind
+instead, since the dynamic type is gone by the time a handler runs: `WithCodec[time.Duration]`
+renders every duration, and `WithCodec[int64]` sees every int width (`slog` converts them all to
+`int64`). Registering a type that could never match panics at construction — an interface type,
+or a type `slog` converts before a handler runs (`int`, `float32`, `[]slog.Attr`, ...).
+
+A codec's output is final: it is resolved and redaction reaches inside it, but no codec runs on
+it again — so a codec can emit a group carrying its own input type (a duration as `{human, ns}`,
+say) without recursing. A later registration for the same type or kind replaces the earlier one.
 
 ```go
 log := slog.New(slogx.NewHandler(
@@ -219,8 +234,8 @@ log.Info("login", slog.Any("password", slogx.Secret(pwd))) // ...,"password":"**
 so tests assert on log output instead of parsing it:
 
 ```go
-log, rec := logtest.New()           // records at every level
-log, rec := logtest.NewAt(slog.LevelWarn) // exercises level-gating branches
+log, rec := logtest.New() // records at every level
+// or: log, rec := logtest.NewAt(slog.LevelWarn) — records only Warn and above
 
 svc.Do(ctx, log)
 
@@ -228,9 +243,9 @@ entries := rec.FilterMessage("Request failed")
 v, ok := entries[0].Attr("request_id")
 ```
 
-`Entry.Attrs` resolves attributes (including `LogValuer`s and groups) into a nested map; the
-`Recorder` is safe for concurrent use and offers `All`/`Len`/`Reset`/`FilterMessage`/
-`FilterLevel`/`FilterAttr`.
+`Entry.Attrs` resolves attributes (including `LogValuer`s and groups) into a nested map, so
+duplicate keys at one level collapse to the last value; the `Recorder` is safe for concurrent
+use and offers `All`/`Len`/`Reset`/`FilterMessage`/`FilterLevel`/`FilterAttr`.
 
 
 ## Alternatives
