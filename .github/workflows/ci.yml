@@ -13,7 +13,9 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        go: [oldstable, stable]
+        # go.mod's floor first, so a stdlib behaviour that only holds on newer
+        # toolchains cannot slip in unnoticed.
+        go: ['1.24', oldstable, stable]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -29,7 +31,7 @@ jobs:
       # alloc_test.go is excluded under -race: instrumentation allocates and
       # breaks the budgets, so the allocation gates run uninstrumented.
       - name: test allocation budgets
-        run: go test -count=1 -run 'TestHandleAllocs' .
+        run: go test -count=1 -run 'Allocs' .
 
       - name: submit coverage
         if: matrix.go == 'stable'
@@ -53,4 +55,6 @@ jobs:
 
       - uses: golangci/golangci-lint-action@v9
         with:
-          version: latest
+          # Pinned: a floating version turns every linter release into a red
+          # build on an unchanged tree. Bump deliberately.
+          version: v2.13.2

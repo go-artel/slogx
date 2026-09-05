@@ -1,7 +1,7 @@
 .PHONY: test
 test:
 	go test -race -count=1 ./...
-	go test -count=1 -run 'TestHandleAllocs' .
+	go test -count=1 -run 'Allocs' .
 
 .PHONY: lint
 lint:

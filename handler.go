@@ -70,15 +70,10 @@ func (h *Handler) Enabled(ctx context.Context, level slog.Level) bool {
 func (h *Handler) Handle(ctx context.Context, rec slog.Record) error {
 	ctxAttrs := notShadowed(h.enrich(ctx), rec, h.bound)
 
-	if h.cfg.active() {
-		out := slog.NewRecord(rec.Time, rec.Level, rec.Message, rec.PC)
-		rec.Attrs(func(a slog.Attr) bool {
-			out.AddAttrs(h.cfg.apply(a))
-			return true
-		})
-		out.AddAttrs(h.cfg.applyAll(ctxAttrs)...)
-
-		return h.next.Handle(ctx, out)
+	// Rebuilding the record costs a copy of every attribute, so it happens
+	// only when some attribute would actually come out different.
+	if h.cfg.active() && (h.cfg.touchesRecord(rec) || h.cfg.touchesAny(ctxAttrs)) {
+		return h.next.Handle(ctx, h.rebuild(rec, ctxAttrs))
 	}
 
 	if len(ctxAttrs) == 0 {
@@ -94,6 +89,27 @@ func (h *Handler) Handle(ctx context.Context, rec slog.Record) error {
 	return h.next.Handle(ctx, rec)
 }
 
+// rebuild returns a fresh record carrying rec's attributes and then ctxAttrs,
+// all with the codecs and redaction applied. The attributes are gathered
+// first and added in one call, so the record's backing array grows once.
+func (h *Handler) rebuild(rec slog.Record, ctxAttrs []slog.Attr) slog.Record {
+	var buf [16]slog.Attr
+
+	applied := buf[:0]
+	rec.Attrs(func(a slog.Attr) bool {
+		applied = append(applied, h.cfg.apply(a))
+		return true
+	})
+	for _, a := range ctxAttrs {
+		applied = append(applied, h.cfg.apply(a))
+	}
+
+	out := slog.NewRecord(rec.Time, rec.Level, rec.Message, rec.PC)
+	out.AddAttrs(applied...)
+
+	return out
+}
+
 // enrich merges the context-accumulated attributes with the extractor
 // outputs. On a key conflict the extractor value wins: extract reads the
 // context at Handle time, so its value is fresher than one stamped earlier.
@@ -105,12 +121,12 @@ func (h *Handler) enrich(ctx context.Context) []slog.Attr {
 		return attrs
 	}
 
-	var extracted []slog.Attr
-	if len(h.cfg.extractors) == 1 {
-		extracted = h.cfg.extractors[0](ctx)
-	} else {
-		for _, extract := range h.cfg.extractors {
-			extracted = append(extracted, extract(ctx)...)
+	// Clip before appending the next extractor's result: the first result's
+	// spare capacity belongs to the extractor.
+	extracted := h.cfg.extractors[0](ctx)
+	for _, extract := range h.cfg.extractors[1:] {
+		if more := extract(ctx); len(more) != 0 {
+			extracted = append(slices.Clip(extracted), more...)
 		}
 	}
 
@@ -122,37 +138,43 @@ func (h *Handler) enrich(ctx context.Context) []slog.Attr {
 	// only when the extractors introduced a conflict or a zero Attr; typical
 	// trace-fields extraction introduces neither, and every record pays for
 	// this merge.
-	if merged, ok := mergeDistinct(attrs, extracted); ok {
-		return merged
+	if !distinct(attrs, extracted) {
+		return deduplicateAttrsByLast(slices.Concat(attrs, extracted))
 	}
 
-	return deduplicateAttrsByLast(slices.Concat(attrs, extracted))
+	// The handler only reads the merged slice, so with nothing to merge into
+	// the extractor's result is used as is.
+	if len(attrs) == 0 {
+		return extracted
+	}
+
+	return append(slices.Clip(attrs), extracted...)
 }
 
-// mergeDistinct appends extracted to attrs when no dedup work is needed — no
-// zero Attrs, no inline groups whose members would need member-wise dedup, and
-// no duplicate keys within extracted or across the two slices. The append
-// never writes into either input's backing array.
-func mergeDistinct(attrs, extracted []slog.Attr) ([]slog.Attr, bool) {
-	for i, e := range extracted {
+// distinct reports whether appending more to attrs needs no dedup work: more
+// carries no zero Attr, no inline group (whose members would need member-wise
+// dedup), and no key repeated within more or already present in attrs. attrs
+// itself is taken as deduped.
+func distinct(attrs, more []slog.Attr) bool {
+	for i, e := range more {
 		if e.Equal(slog.Attr{}) {
-			return nil, false
+			return false
 		}
 
 		if e.Key == "" {
 			if e.Value.Kind() == slog.KindGroup {
-				return nil, false
+				return false
 			}
 
 			continue
 		}
 
-		if bindsKey(attrs, e.Key) || bindsKey(extracted[:i], e.Key) {
-			return nil, false
+		if bindsKey(attrs, e.Key) || bindsKey(more[:i], e.Key) {
+			return false
 		}
 	}
 
-	return append(attrs[:len(attrs):len(attrs)], extracted...), true
+	return true
 }
 
 // notShadowed returns the context attributes whose keys neither the record
@@ -166,14 +188,10 @@ func notShadowed(attrs []slog.Attr, rec slog.Record, bound []string) []slog.Attr
 		return attrs
 	}
 
-	keys := make(map[string]struct{}, rec.NumAttrs()+len(bound))
-	rec.Attrs(func(a slog.Attr) bool {
-		collectKeys(keys, a)
-		return true
-	})
-	for _, k := range bound {
-		keys[k] = struct{}{}
-	}
+	// A linear scan per context attr: the sets are a handful of keys each,
+	// where a lookup map would cost more to build than it saves — and spill
+	// to the heap past eight keys.
+	keys := shadowSet{rec: &rec, bound: bound}
 
 	// In the common case no key collides and attrs passes through untouched;
 	// the filtered copy is allocated only on the first shadowed attr.
@@ -201,12 +219,33 @@ func notShadowed(attrs []slog.Attr, rec slog.Record, bound []string) []slog.Attr
 	return attrs
 }
 
+// shadowSet is the set of keys the record and the bound attributes occupy at
+// the current level, inline-group members included.
+type shadowSet struct {
+	rec   *slog.Record
+	bound []string
+}
+
+func (s shadowSet) has(key string) bool {
+	if slices.Contains(s.bound, key) {
+		return true
+	}
+
+	found := false
+	s.rec.Attrs(func(a slog.Attr) bool {
+		found = attrBindsKey(a, key)
+		return !found
+	})
+
+	return found
+}
+
 // unshadowed strips from a whatever keys shadows: a itself when its key is
 // listed, or the listed members of an inline group. keep reports whether
 // anything remains, changed whether a differs from the result.
-func unshadowed(a slog.Attr, keys map[string]struct{}) (out slog.Attr, keep, changed bool) {
+func unshadowed(a slog.Attr, keys shadowSet) (out slog.Attr, keep, changed bool) {
 	if a.Key != "" {
-		_, shadowed := keys[a.Key]
+		shadowed := keys.has(a.Key)
 
 		return a, !shadowed, shadowed
 	}
@@ -237,22 +276,6 @@ func unshadowed(a slog.Attr, keys map[string]struct{}) (out slog.Attr, keep, cha
 		return a, false, true
 	default:
 		return slog.Attr{Value: slog.GroupValue(kept...)}, true, true
-	}
-}
-
-// collectKeys adds the keys a contributes at its own level: its key, or the
-// keys of its members when a is an inline (empty-key) group.
-func collectKeys(keys map[string]struct{}, a slog.Attr) {
-	if a.Key != "" {
-		keys[a.Key] = struct{}{}
-
-		return
-	}
-
-	if a.Value.Kind() == slog.KindGroup {
-		for _, m := range a.Value.Group() {
-			collectKeys(keys, m)
-		}
 	}
 }
 
@@ -300,7 +323,7 @@ func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 // each other's bindings. Members of inline (empty-key) groups land at the
 // same level as their siblings, so their keys count too.
 func appendKeys(keys []string, attrs []slog.Attr) []string {
-	out := keys[:len(keys):len(keys)]
+	out := slices.Clip(keys)
 	for _, a := range attrs {
 		if a.Key != "" {
 			out = append(out, a.Key)

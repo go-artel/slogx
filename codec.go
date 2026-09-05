@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"reflect"
+	"slices"
 	"time"
 )
 
@@ -201,6 +202,43 @@ func (c *config) applyAttr(a slog.Attr, encode bool) slog.Attr {
 	}
 
 	return a
+}
+
+// touches reports whether apply would return a changed: a redacted key, a
+// value that must be resolved, a codec match, or a group with such a member.
+func (c *config) touches(a slog.Attr) bool {
+	if _, ok := c.redact[a.Key]; ok {
+		return true
+	}
+
+	switch kind := a.Value.Kind(); kind {
+	case slog.KindLogValuer:
+		return true
+	case slog.KindAny:
+		_, ok := c.codecs[reflect.TypeOf(a.Value.Any())]
+
+		return ok
+	case slog.KindGroup:
+		return slices.ContainsFunc(a.Value.Group(), c.touches)
+	default:
+		_, ok := c.kindCodecs[kind]
+
+		return ok
+	}
+}
+
+func (c *config) touchesAny(attrs []slog.Attr) bool {
+	return slices.ContainsFunc(attrs, c.touches)
+}
+
+func (c *config) touchesRecord(rec slog.Record) bool {
+	touched := false
+	rec.Attrs(func(a slog.Attr) bool {
+		touched = c.touches(a)
+		return !touched
+	})
+
+	return touched
 }
 
 func (c *config) applyAll(attrs []slog.Attr) []slog.Attr {

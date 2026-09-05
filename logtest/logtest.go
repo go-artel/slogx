@@ -6,6 +6,7 @@ import (
 	"context"
 	"log/slog"
 	"reflect"
+	"slices"
 	"sync"
 	"time"
 )
@@ -215,7 +216,7 @@ func (h *handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	return &handler{
 		rec:   h.rec,
 		level: h.level,
-		goas:  append(h.goas[:len(h.goas):len(h.goas)], groupOrAttrs{attrs: resolved}),
+		goas:  append(slices.Clip(h.goas), groupOrAttrs{attrs: resolved}),
 	}
 }
 
@@ -224,7 +225,7 @@ func (h *handler) WithGroup(name string) slog.Handler {
 		return h
 	}
 
-	return &handler{rec: h.rec, level: h.level, goas: append(h.goas[:len(h.goas):len(h.goas)], groupOrAttrs{group: name})}
+	return &handler{rec: h.rec, level: h.level, goas: append(slices.Clip(h.goas), groupOrAttrs{group: name})}
 }
 
 // resolveAttr resolves a's value and, for a group, its members recursively.

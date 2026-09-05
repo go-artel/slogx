@@ -16,10 +16,17 @@ const ctxKeyAttrs ctxKey = iota
 // survivor keeps its later position, so an override also moves the key toward
 // the end of the output order.
 func ContextWithAttrs(ctx context.Context, attrs ...slog.Attr) context.Context {
-	ctxAttrs, _ := ctx.Value(ctxKeyAttrs).([]slog.Attr) //nolint:errcheck // absent value yields a nil slice
-	deduped := deduplicateAttrsByLast(slices.Concat(ctxAttrs, attrs))
+	ctxAttrs := contextAttrs(ctx)
 
-	return context.WithValue(ctx, ctxKeyAttrs, deduped)
+	// Clip so the append never lands in the parent's backing array, which
+	// sibling derivations share; the stored slice is already deduped, so the
+	// full re-dedup runs only when attrs actually conflicts with it.
+	merged := append(slices.Clip(ctxAttrs), attrs...)
+	if !distinct(ctxAttrs, attrs) {
+		merged = deduplicateAttrsByLast(merged)
+	}
+
+	return context.WithValue(ctx, ctxKeyAttrs, merged)
 }
 
 // ContextAttrs returns a copy of the attributes carried by ctx. The copy is

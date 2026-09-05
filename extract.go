@@ -17,7 +17,8 @@ import (
 // fresher than one stamped earlier. An explicit attribute — call-site or
 // Logger.With-bound — still wins over both, and an extractor registered later
 // wins over an earlier one. Returning nil or an empty slice adds nothing.
-// Redaction and codecs apply to extracted attributes like to any others.
+// Redaction and codecs apply to extracted attributes like to any others. The
+// handler only reads the returned slice and does not retain it past the call.
 //
 // The handler calls extract at Handle time on whichever goroutine logs; an
 // extractor that touches shared state must be safe for concurrent use.
