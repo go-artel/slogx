@@ -49,10 +49,11 @@ func TestNamedEmptyNameReturnsBase(t *testing.T) {
 	assert.Same(t, base, Named(base, ""))
 }
 
-func TestNamedNilBaseDoesNotPanic(t *testing.T) {
+func TestNamedNilBaseDiscards(t *testing.T) {
 	log := Named(nil, "gateway")
 	require.NotNil(t, log)
-	log.InfoContext(t.Context(), "discarded")
+	assert.False(t, log.Enabled(t.Context(), slog.LevelError), "a nil base yields a logger that discards")
+	assert.Equal(t, slog.DiscardHandler, log.Handler())
 }
 
 func TestNamedChainsThroughUnwrappingDecorator(t *testing.T) {
@@ -304,4 +305,17 @@ func TestNamedBindingBeforeGroupDoesNotSuppressStampInGroup(t *testing.T) {
 	http, ok := got["http"].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, "gateway", http["logger"], "inside the group the stamp is a different qualified key")
+}
+
+func TestLoggerName(t *testing.T) {
+	base := slog.New(slog.DiscardHandler)
+	gw := Named(base, "gateway")
+
+	assert.Empty(t, LoggerName(nil))
+	assert.Empty(t, LoggerName(base), "an unnamed logger has no name")
+	assert.Equal(t, "gateway", LoggerName(gw))
+	assert.Equal(t, "gateway.isapi", LoggerName(Named(gw, "isapi")))
+	assert.Equal(t, "gateway", LoggerName(gw.With(slog.String("device", "cam-1"))), "bindings keep the name")
+	assert.Equal(t, "gateway", LoggerName(slog.New(NewHandler(gw.Handler()))), "visible through Unwrap-exposing decorators")
+	assert.Empty(t, LoggerName(slog.New(opaqueHandler{next: gw.Handler()})), "hidden by an opaque decorator")
 }

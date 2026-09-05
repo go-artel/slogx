@@ -21,7 +21,8 @@ const nameKey = "logger"
 // unstamped, so the explicit or outermost name wins. Like the parent name, a
 // binding is visible through Unwrap-exposing decorators only: one made on an
 // opaque handler before Named wrapped it goes unnoticed. An empty name returns
-// base unchanged; a nil base yields a logger that discards.
+// base unchanged; a nil base yields a logger that discards. The key and the
+// dot separator are fixed — rename them with the sink handler's ReplaceAttr.
 //
 // Call Named before WithGroup: like context attributes, the logger
 // attribute is appended at Handle time and nests inside an open group.
@@ -46,6 +47,19 @@ func Named(base *slog.Logger, name string) *slog.Logger {
 	}
 
 	return slog.New(&nameHandler{next: h, name: name, stamped: stamped})
+}
+
+// LoggerName returns the component name Named gave log — the dot-chained
+// segments a record's "logger" attribute would carry — or "" when log is nil
+// or carries no name reachable through Unwrap-exposing decorators.
+func LoggerName(log *slog.Logger) string {
+	if log == nil {
+		return ""
+	}
+
+	name, _ := findName(log.Handler())
+
+	return name
 }
 
 // findName walks the decorator chain via Unwrap and returns the accumulated

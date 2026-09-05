@@ -14,7 +14,10 @@ const ctxKeyAttrs ctxKey = iota
 // the ones already carried by ctx. When a key repeats, the last occurrence
 // wins, so a later layer overrides an earlier value under the same name; the
 // survivor keeps its later position, so an override also moves the key toward
-// the end of the output order.
+// the end of the output order. A zero Attr is discarded. Members of an inline
+// (empty-key) group compete by key like direct attributes, since slog flattens
+// such a group into the current level. Values are stored as given: a LogValuer
+// is resolved on every record the context reaches, not once here.
 func ContextWithAttrs(ctx context.Context, attrs ...slog.Attr) context.Context {
 	ctxAttrs := contextAttrs(ctx)
 
@@ -27,6 +30,28 @@ func ContextWithAttrs(ctx context.Context, attrs ...slog.Attr) context.Context {
 	}
 
 	return context.WithValue(ctx, ctxKeyAttrs, merged)
+}
+
+// ContextWithoutAttrs returns a new context carrying the attributes of ctx
+// except those under the given keys. The context stores attributes
+// additively — overriding a key keeps it in the output — so this is the way to
+// drop one before handing the context on. Members of inline (empty-key)
+// groups are not addressable by key and stay; a key ctx does not carry is a
+// no-op, and with no keys the context is returned unchanged.
+func ContextWithoutAttrs(ctx context.Context, keys ...string) context.Context {
+	ctxAttrs := contextAttrs(ctx)
+	if len(keys) == 0 || len(ctxAttrs) == 0 {
+		return ctx
+	}
+
+	kept := slices.DeleteFunc(slices.Clone(ctxAttrs), func(a slog.Attr) bool {
+		return a.Key != "" && slices.Contains(keys, a.Key)
+	})
+	if len(kept) == len(ctxAttrs) {
+		return ctx
+	}
+
+	return context.WithValue(ctx, ctxKeyAttrs, kept)
 }
 
 // ContextAttrs returns a copy of the attributes carried by ctx. The copy is
@@ -49,10 +74,6 @@ func contextAttrs(ctx context.Context) []slog.Attr {
 // key like their siblings and the group keeps only the winning ones, while an
 // empty-key attr of another kind passes through untouched.
 func deduplicateAttrsByLast(attrs []slog.Attr) []slog.Attr {
-	if len(attrs) == 0 {
-		return attrs
-	}
-
 	seen := make(map[string]struct{}, len(attrs))
 
 	stack := dedupBackward(attrs, seen, make([]slog.Attr, 0, len(attrs)))

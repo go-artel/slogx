@@ -1,6 +1,7 @@
 package slogx
 
 import (
+	"bytes"
 	"log/slog"
 	"sync"
 	"testing"
@@ -173,4 +174,42 @@ func TestContextWithAttrsKeepsEmptyKeyNonGroup(t *testing.T) {
 
 	assert.Equal(t, []slog.Attr{slog.String("", "first"), slog.String("", "second")}, ContextAttrs(ctx),
 		"an empty-key scalar is not a name and never shadows")
+}
+
+func TestContextWithoutAttrsDropsKeys(t *testing.T) {
+	ctx := ContextWithAttrs(t.Context(),
+		slog.String("request_id", "abc"), slog.String("tenant", "acme"), slog.String("region", "eu"))
+	child := ContextWithoutAttrs(ctx, "tenant", "missing")
+
+	assert.Equal(t, []slog.Attr{slog.String("request_id", "abc"), slog.String("region", "eu")}, ContextAttrs(child))
+	assert.Len(t, ContextAttrs(ctx), 3, "the parent keeps its attributes")
+}
+
+func TestContextWithoutAttrsKeepsInlineGroupMembers(t *testing.T) {
+	ctx := ContextWithAttrs(t.Context(), slog.Group("", slog.String("tenant", "acme")), slog.String("tenant2", "x"))
+	child := ContextWithoutAttrs(ctx, "tenant")
+
+	assert.Same(t, ctx, child, "an inline-group member is not addressable by key, so nothing changes")
+}
+
+func TestContextWithoutAttrsNoOpReturnsSameContext(t *testing.T) {
+	ctx := ContextWithAttrs(t.Context(), slog.String("request_id", "abc"))
+
+	assert.Same(t, ctx, ContextWithoutAttrs(ctx), "no keys")
+	assert.Same(t, ctx, ContextWithoutAttrs(ctx, "missing"), "no matching key")
+
+	empty := t.Context()
+	assert.Same(t, empty, ContextWithoutAttrs(empty, "request_id"), "no attributes")
+}
+
+func TestContextWithoutAttrsThenHandle(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil)))
+
+	ctx := ContextWithAttrs(t.Context(), slog.String("request_id", "abc"), slog.String("tenant", "acme"))
+	log.InfoContext(ContextWithoutAttrs(ctx, "tenant"), "hello")
+
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "abc", got["request_id"])
+	assert.NotContains(t, got, "tenant")
 }

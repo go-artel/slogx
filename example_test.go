@@ -3,6 +3,7 @@ package slogx_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"time"
@@ -30,6 +31,20 @@ func ExampleNewHandler() {
 	ctx := slogx.ContextWithAttrs(context.Background(), slog.String("request_id", "abc"))
 	log.InfoContext(ctx, "handled")
 	// Output: {"level":"INFO","msg":"handled","request_id":"abc"}
+}
+
+func ExampleContextWithAttrs() {
+	ctx := slogx.ContextWithAttrs(context.Background(),
+		slog.String("request_id", "abc"),
+		slog.String("tenant", "acme"),
+	)
+	ctx = slogx.ContextWithAttrs(ctx, slog.String("request_id", "xyz")) // overrides "request_id"
+
+	fmt.Println(slogx.ContextAttrs(ctx))
+	fmt.Println(slogx.ContextAttrs(slogx.ContextWithoutAttrs(ctx, "tenant")))
+	// Output:
+	// [tenant=acme request_id=xyz]
+	// [request_id=xyz]
 }
 
 func ExampleWithExtractor() {

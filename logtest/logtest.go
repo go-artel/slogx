@@ -14,7 +14,9 @@ import (
 // Entry is a single recorded log record. Attrs holds the record's attributes
 // resolved into a nested map (a group attr becomes a nested map). Duplicate
 // keys at one level collapse to the last value, as a map cannot represent
-// them; assert on rendered output where duplicates themselves matter.
+// them; assert on rendered output where duplicates themselves matter. Scalars
+// are stored as slog resolves them: every signed int width as int64, every
+// unsigned width as uint64, float32 as float64.
 type Entry struct {
 	Time    time.Time
 	Level   slog.Level
@@ -106,27 +108,10 @@ func (r *Recorder) Reset() {
 	r.entries = nil
 }
 
-// FilterMessage returns the entries whose Message equals msg.
-func (r *Recorder) FilterMessage(msg string) []Entry {
-	return r.filter(func(e Entry) bool { return e.Message == msg })
-}
-
-// FilterLevel returns the entries logged at exactly level.
-func (r *Recorder) FilterLevel(level slog.Level) []Entry {
-	return r.filter(func(e Entry) bool { return e.Level == level })
-}
-
-// FilterAttr returns the entries carrying a top-level attribute key with the
-// given value. Values are compared with reflect.DeepEqual, so slice, map, and
-// group values (recorded as nested maps) match too.
-func (r *Recorder) FilterAttr(key string, value any) []Entry {
-	return r.filter(func(e Entry) bool {
-		v, ok := e.Attrs[key]
-		return ok && reflect.DeepEqual(v, value)
-	})
-}
-
-func (r *Recorder) filter(keep func(Entry) bool) []Entry {
+// Filter returns the entries for which keep reports true, in emission order.
+// The named Filter* methods are conveniences over it; reach for Filter when a
+// test needs a level range, a message substring, or a key inside a group.
+func (r *Recorder) Filter(keep func(Entry) bool) []Entry {
 	var out []Entry
 	for _, e := range r.All() {
 		if keep(e) {
@@ -135,6 +120,27 @@ func (r *Recorder) filter(keep func(Entry) bool) []Entry {
 	}
 
 	return out
+}
+
+// FilterMessage returns the entries whose Message equals msg.
+func (r *Recorder) FilterMessage(msg string) []Entry {
+	return r.Filter(func(e Entry) bool { return e.Message == msg })
+}
+
+// FilterLevel returns the entries logged at exactly level.
+func (r *Recorder) FilterLevel(level slog.Level) []Entry {
+	return r.Filter(func(e Entry) bool { return e.Level == level })
+}
+
+// FilterAttr returns the entries carrying a top-level attribute key with the
+// given value. Values are compared with reflect.DeepEqual, so slice, map, and
+// group values (recorded as nested maps) match too — and the comparison is
+// type-strict, so compare against the widened type: int64(200), not 200.
+func (r *Recorder) FilterAttr(key string, value any) []Entry {
+	return r.Filter(func(e Entry) bool {
+		v, ok := e.Attrs[key]
+		return ok && reflect.DeepEqual(v, value)
+	})
 }
 
 type groupOrAttrs struct {

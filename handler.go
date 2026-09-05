@@ -18,9 +18,11 @@ import (
 //
 // On a key conflict an explicit attribute wins: call-site attrs and
 // Logger.With-bound attrs shadow the same-key context and extracted
-// attributes, so the key is emitted once. Attributes bound to the wrapped
-// handler before NewHandler wrapped it are invisible to this shadowing —
-// wrap first, bind after.
+// attributes, so the key is emitted once. Members of inline (empty-key)
+// groups count as keys at their own level; a group under a shadowed key is
+// skipped whole, its members are not merged. Attributes bound to the wrapped
+// handler before NewHandler wrapped it are invisible to this handler entirely
+// — neither shadowed, redacted, nor encoded — so wrap first, bind after.
 //
 // Wrap the root handler of the chain: context attributes are appended at
 // Handle time, so they land wherever the wrapped handler currently writes

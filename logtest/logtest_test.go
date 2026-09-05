@@ -80,6 +80,24 @@ func TestRecorderFilters(t *testing.T) {
 	byAttr := rec.FilterAttr("request_id", "r2")
 	require.Len(t, byAttr, 1)
 	assert.Equal(t, "b", byAttr[0].Message)
+
+	atLeastWarn := rec.Filter(func(e logtest.Entry) bool { return e.Level >= slog.LevelWarn })
+	require.Len(t, atLeastWarn, 1)
+	assert.Equal(t, "b", atLeastWarn[0].Message)
+}
+
+func TestRecorderFilterReachesGroupMembers(t *testing.T) {
+	log, rec := logtest.New()
+
+	log.Info("a", slog.Group("http", slog.String("path", "/v1")))
+	log.Info("b", slog.Group("http", slog.String("path", "/v2")))
+
+	got := rec.Filter(func(e logtest.Entry) bool {
+		http, ok := e.Attrs["http"].(map[string]any)
+		return ok && http["path"] == "/v2"
+	})
+	require.Len(t, got, 1)
+	assert.Equal(t, "b", got[0].Message)
 }
 
 func TestRecorderReset(t *testing.T) {
@@ -288,4 +306,41 @@ func TestWithAttrsResolvesOnce(t *testing.T) {
 	second, _ := all[1].Attr("n")
 	assert.Equal(t, first, second, "a WithAttrs-bound LogValuer resolves once at binding time")
 	assert.Equal(t, 1, n)
+}
+
+func TestNewAtFollowsLevelVar(t *testing.T) {
+	var level slog.LevelVar
+	level.Set(slog.LevelWarn)
+	log, rec := logtest.NewAt(&level)
+
+	log.Info("dropped")
+	level.Set(slog.LevelInfo)
+	log.Info("kept")
+
+	all := rec.All()
+	require.Len(t, all, 1)
+	assert.Equal(t, "kept", all[0].Message, "the level is consulted per call, not captured at construction")
+}
+
+func TestRecorderCollapsesDuplicateKeysToLast(t *testing.T) {
+	log, rec := logtest.New()
+
+	log.Info("m", slog.String("k", "first"), slog.String("k", "last"))
+
+	all := rec.All()
+	require.Len(t, all, 1)
+	assert.Equal(t, map[string]any{"k": "last"}, all[0].Attrs)
+}
+
+func TestRecorderWidensScalars(t *testing.T) {
+	log, rec := logtest.New()
+
+	log.Info("m", slog.Int("status", 200), slog.Any("ratio", float32(0.5)), slog.Any("small", uint8(7)))
+
+	all := rec.All()
+	require.Len(t, all, 1)
+	assert.Equal(t, map[string]any{"status": int64(200), "ratio": float64(0.5), "small": uint64(7)}, all[0].Attrs,
+		"values are stored as slog resolves them, so FilterAttr must compare against the widened type")
+	assert.Empty(t, rec.FilterAttr("status", 200))
+	assert.Len(t, rec.FilterAttr("status", int64(200)), 1)
 }

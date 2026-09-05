@@ -369,3 +369,38 @@ func TestWithRedactIgnoresEmptyKey(t *testing.T) {
 	assert.Equal(t, "bob", got["user"], "the inline group's members still land at the top level")
 	assert.Equal(t, "***", got["password"])
 }
+
+func TestWithCodecLaterRegistrationReplacesEarlier(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil),
+		WithCodec(func(deviceID) slog.Value { return slog.StringValue("first") }),
+		WithCodec(func(deviceID) slog.Value { return slog.StringValue("second") }),
+		WithCodec(func(time.Duration) slog.Value { return slog.StringValue("first") }),
+		WithCodec(func(time.Duration) slog.Value { return slog.StringValue("second") })))
+
+	log.InfoContext(t.Context(), "seen", slog.Any("device", deviceID{}), slog.Duration("elapsed", time.Second))
+
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "second", got["device"], "the later type codec wins")
+	assert.Equal(t, "second", got["elapsed"], "the later kind codec wins")
+}
+
+func TestWithCodecPointerAndValueAreDistinctTypes(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil),
+		WithCodec(func(deviceID) slog.Value { return slog.StringValue("value") })))
+	id := deviceID{vendor: "hik", serial: "42"}
+
+	log.InfoContext(t.Context(), "seen", slog.Any("value", id), slog.Any("pointer", &id))
+
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "value", got["value"])
+	assert.Equal(t, map[string]any{}, got["pointer"], "a *T attr falls through a T codec to the default rendering")
+
+	buf.Reset()
+	log = slog.New(NewHandler(slog.NewJSONHandler(&buf, nil),
+		WithCodec(func(*deviceID) slog.Value { return slog.StringValue("pointer") })))
+	log.InfoContext(t.Context(), "seen", slog.Any("pointer", &id))
+
+	assert.Equal(t, "pointer", decodeLine(t, buf.Bytes())["pointer"], "a *T codec matches the pointer")
+}

@@ -387,3 +387,55 @@ func TestHandlerWithAttrsReadsKeysBeforeHandingOff(t *testing.T) {
 	got := decodeLine(t, buf.Bytes())
 	assert.Equal(t, "bound", got["request_id"])
 }
+
+// TestDistinctAppendMatchesDedup pins the fast path enrich and
+// ContextWithAttrs take against the general dedup it must be equivalent to:
+// whenever distinct reports true, a plain append yields what
+// deduplicateAttrsByLast would.
+func TestDistinctAppendMatchesDedup(t *testing.T) {
+	a, b, c := slog.String("a", "1"), slog.String("b", "2"), slog.String("c", "3")
+	inline := slog.Group("", slog.String("d", "4"))
+
+	for name, tc := range map[string]struct {
+		attrs, more []slog.Attr
+		distinct    bool
+	}{
+		"disjoint":                  {[]slog.Attr{a}, []slog.Attr{b, c}, true},
+		"nothing to merge into":     {nil, []slog.Attr{a, b}, true},
+		"nothing to merge":          {[]slog.Attr{a}, nil, true},
+		"empty-key scalar":          {[]slog.Attr{a}, []slog.Attr{slog.String("", "x")}, true},
+		"inline group in attrs":     {[]slog.Attr{inline}, []slog.Attr{a}, true},
+		"cross duplicate":           {[]slog.Attr{a}, []slog.Attr{slog.String("a", "9")}, false},
+		"duplicate within more":     {[]slog.Attr{a}, []slog.Attr{b, slog.String("b", "9")}, false},
+		"zero attr":                 {[]slog.Attr{a}, []slog.Attr{{}}, false},
+		"inline group in more":      {[]slog.Attr{a}, []slog.Attr{inline}, false},
+		"inline member conflict":    {[]slog.Attr{inline}, []slog.Attr{slog.String("d", "9")}, false},
+		"inline member in attrs ok": {[]slog.Attr{inline}, []slog.Attr{b}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.distinct, distinct(tc.attrs, tc.more))
+			if tc.distinct {
+				assert.Equal(t,
+					deduplicateAttrsByLast(slices.Concat(tc.attrs, tc.more)),
+					append(slices.Clip(tc.attrs), tc.more...),
+					"the fast path must produce exactly what the general dedup does")
+			}
+		})
+	}
+}
+
+func TestHandlerUnshadowedInlineGroupPassesThrough(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil)))
+
+	ctx := ContextWithAttrs(t.Context(),
+		slog.Group("", slog.String("tenant", "acme")),
+		slog.String("", "anonymous"),
+		slog.String("request_id", "ctx"))
+	log.InfoContext(ctx, "m", slog.String("request_id", "call"))
+
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "call", got["request_id"])
+	assert.Equal(t, "acme", got["tenant"], "an inline group with no shadowed member is kept as is")
+	assert.Equal(t, "anonymous", got[""], "an empty-key scalar is not a name and is never shadowed")
+}

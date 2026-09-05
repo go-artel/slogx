@@ -27,9 +27,10 @@ func (c *config) active() bool {
 // log shape at one place instead of at every call site.
 //
 // For a type slog stores as KindAny the codec fires whenever an attribute
-// carries exactly that dynamic type (no interface or assignability matching),
-// and the type's own LogValuer wins: values are resolved before codecs run, so
-// a type codec only sees values that did not render themselves.
+// carries exactly that dynamic type (no interface or assignability matching;
+// *T is distinct from T), and the type's own LogValuer wins: values are
+// resolved before codecs run, so a type codec only sees values that did not
+// render themselves.
 //
 // For the seven types slog stores under a dedicated kind — string, bool,
 // int64, uint64, float64, time.Time, time.Duration — the codec matches that
@@ -43,6 +44,10 @@ func (c *config) active() bool {
 // own input type (a duration as {human, ns}, say) without recursing forever.
 // A later WithCodec for the same type — or the same kind — replaces the
 // earlier one.
+//
+// The handler calls encode at Handle time (and from WithAttrs) on whichever
+// goroutine logs; a codec that touches shared state must be safe for
+// concurrent use.
 //
 // WithCodec panics when T could never match an attribute: an interface type (a
 // dynamic type never equals an interface) or a type slog converts to another
@@ -127,11 +132,16 @@ func convertedType(t reflect.Type) string {
 }
 
 // WithRedact masks the value of every attribute whose key matches one of keys
-// as "***", at any nesting depth — including groups produced by a LogValuer or
-// a codec. A matching key is masked before its value is resolved or encoded,
-// so no rendering can resurface it; a group under a matching key is masked
-// whole. The empty key is not a name — slog inlines empty-key groups — and is
-// ignored.
+// as "***" — call-site, context, bound, and members of groups at any depth,
+// including groups produced by a LogValuer or a codec. A matching key is
+// masked before its value is resolved or encoded, so no rendering can
+// resurface it; a group under a matching key is masked whole. The empty key is
+// not a name — slog inlines empty-key groups — and is ignored.
+//
+// Only attribute keys are matched: a value slog stores as KindAny (a struct, a
+// map, a slice) is opaque, its fields are not inspected. Give such a type a
+// LogValuer or a codec rendering it as a group for redaction to reach inside;
+// masking by path or pattern belongs to the wrapped handler's ReplaceAttr.
 func WithRedact(keys ...string) Option {
 	return func(c *config) {
 		for _, k := range keys {
