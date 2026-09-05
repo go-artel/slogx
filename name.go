@@ -3,6 +3,7 @@ package slogx
 import (
 	"context"
 	"log/slog"
+	"slices"
 )
 
 // nameKey is the attribute key Named stamps records with.
@@ -17,7 +18,9 @@ const nameKey = "logger"
 // which case the outer name alone is stamped — never a duplicate key. A record
 // already carrying a "logger" attribute — from an outer Named logger, an
 // explicit call-site attr, or one bound via Logger.With — is passed through
-// unstamped, so the explicit or outermost name wins. An empty name returns
+// unstamped, so the explicit or outermost name wins. Like the parent name, a
+// binding is visible through Unwrap-exposing decorators only: one made on an
+// opaque handler before Named wrapped it goes unnoticed. An empty name returns
 // base unchanged; a nil base yields a logger that discards.
 //
 // Call Named before WithGroup: like context attributes, the logger
@@ -37,36 +40,42 @@ func Named(base *slog.Logger, name string) *slog.Logger {
 		return slog.New(&nameHandler{next: nh.next, name: nh.name + "." + name, stamped: nh.stamped})
 	}
 
-	if parent := findName(h); parent != "" {
+	parent, stamped := findName(h)
+	if parent != "" {
 		name = parent + "." + name
 	}
 
-	return slog.New(&nameHandler{next: h, name: name})
+	return slog.New(&nameHandler{next: h, name: name, stamped: stamped})
 }
 
 // findName walks the decorator chain via Unwrap and returns the accumulated
-// component name, or "" when no nameHandler is reachable. The walk is depth
-// capped so a cyclic Unwrap chain cannot loop it forever.
-func findName(h slog.Handler) string {
+// component name — "" when no nameHandler is reachable — and whether a
+// handler on the way already binds a "logger" attr in the current group scope,
+// so the stamp would duplicate it. The walk is depth capped so a cyclic Unwrap
+// chain cannot loop it forever.
+func findName(h slog.Handler) (name string, stamped bool) {
 	for range 100 {
-		if nh, ok := h.(*nameHandler); ok {
-			return nh.name
+		switch d := h.(type) {
+		case *nameHandler:
+			return d.name, stamped || d.stamped
+		case *Handler:
+			stamped = stamped || slices.Contains(d.bound, nameKey)
 		}
 
 		u, ok := h.(interface{ Unwrap() slog.Handler })
 		if !ok {
-			return ""
+			return "", stamped
 		}
 
 		next := u.Unwrap()
 		if next == nil || next == h {
-			return ""
+			return "", stamped
 		}
 
 		h = next
 	}
 
-	return ""
+	return "", stamped
 }
 
 var _ slog.Handler = (*nameHandler)(nil)
@@ -94,7 +103,7 @@ func (h *nameHandler) Handle(ctx context.Context, rec slog.Record) error {
 	stamped := h.stamped
 	if !stamped {
 		rec.Attrs(func(a slog.Attr) bool {
-			stamped = a.Key == nameKey
+			stamped = attrBindsKey(a, nameKey)
 			return !stamped
 		})
 	}
@@ -113,23 +122,11 @@ func (h *nameHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 		return h
 	}
 
-	return &nameHandler{next: h.next.WithAttrs(attrs), name: h.name, stamped: h.stamped || bindsKey(attrs, nameKey)}
-}
+	// The wrapped handler owns attrs once handed over and may modify it, so
+	// the key is looked up first.
+	stamped := h.stamped || bindsKey(attrs, nameKey)
 
-// bindsKey reports whether attrs carries key, looking through inline
-// (empty-key) groups whose members land at the same level.
-func bindsKey(attrs []slog.Attr, key string) bool {
-	for _, a := range attrs {
-		if a.Key == key {
-			return true
-		}
-
-		if a.Key == "" && a.Value.Kind() == slog.KindGroup && bindsKey(a.Value.Group(), key) {
-			return true
-		}
-	}
-
-	return false
+	return &nameHandler{next: h.next.WithAttrs(attrs), name: h.name, stamped: stamped}
 }
 
 // WithGroup resets the stamped note: the Handle-time stamp lands inside the

@@ -240,3 +240,68 @@ type cycleHandler struct {
 }
 
 func (c *cycleHandler) Unwrap() slog.Handler { return c.next }
+
+func TestNamedCallSiteInlineGroupLoggerAttrWins(t *testing.T) {
+	var buf bytes.Buffer
+	log := Named(slog.New(slog.NewJSONHandler(&buf, nil)), "gateway")
+
+	log.InfoContext(t.Context(), "hello", slog.Group("", slog.String("logger", "explicit")))
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"logger"`)),
+		"a call-site inline-group member lands at the top level and suppresses the stamp too")
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "explicit", got["logger"])
+}
+
+func TestNamedWithAttrsReadsKeysBeforeHandingOff(t *testing.T) {
+	var buf bytes.Buffer
+	log := Named(slog.New(consumingHandler{Handler: slog.NewJSONHandler(&buf, nil)}), "gateway").
+		With(slog.String("logger", "explicit"))
+
+	log.InfoContext(t.Context(), "hello")
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"logger"`)),
+		"the bound logger key must be noticed before the wrapped handler takes ownership of the slice")
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "explicit", got["logger"])
+}
+
+func TestNamedSeesLoggerBoundOnContextHandler(t *testing.T) {
+	var buf bytes.Buffer
+	log := Named(slog.New(NewHandler(slog.NewJSONHandler(&buf, nil))).With(slog.String("logger", "explicit")), "gateway")
+
+	log.InfoContext(t.Context(), "hello")
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"logger"`)),
+		"a logger attr bound on the slogx Handler underneath is visible through Unwrap")
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "explicit", got["logger"])
+}
+
+func TestNamedSeesLoggerBoundOnInnerNamedThroughDecorator(t *testing.T) {
+	var buf bytes.Buffer
+	gw := Named(slog.New(slog.NewJSONHandler(&buf, nil)), "gateway").With(slog.String("logger", "explicit"))
+	sub := Named(slog.New(NewHandler(gw.Handler())), "isapi")
+
+	sub.InfoContext(t.Context(), "hello")
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"logger"`)),
+		"the inner stamp suppression must survive the chain walk")
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "explicit", got["logger"])
+}
+
+func TestNamedBindingBeforeGroupDoesNotSuppressStampInGroup(t *testing.T) {
+	var buf bytes.Buffer
+	base := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil))).
+		With(slog.String("logger", "explicit")).WithGroup("http")
+	log := Named(base, "gateway")
+
+	log.InfoContext(t.Context(), "hello")
+
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "explicit", got["logger"], "the pre-group binding stays at the top level")
+	http, ok := got["http"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "gateway", http["logger"], "inside the group the stamp is a different qualified key")
+}

@@ -46,9 +46,13 @@ func (c *config) active() bool {
 // WithCodec panics when T could never match an attribute: an interface type (a
 // dynamic type never equals an interface) or a type slog converts to another
 // before a handler runs (int, float32, []slog.Attr, slog.Value, ...). All
-// would otherwise be silently dead configuration.
+// would otherwise be silently dead configuration. A nil encode panics too.
 func WithCodec[T any](encode func(T) slog.Value) Option {
 	t := reflect.TypeFor[T]()
+	if encode == nil {
+		panic("slogx: WithCodec[" + t.String() + "]: nil encode function")
+	}
+
 	if t.Kind() == reflect.Interface {
 		panic("slogx: WithCodec[" + t.String() + "]: T must be a concrete type; " +
 			"an interface never matches an attribute's dynamic type")
@@ -125,10 +129,15 @@ func convertedType(t reflect.Type) string {
 // as "***", at any nesting depth — including groups produced by a LogValuer or
 // a codec. A matching key is masked before its value is resolved or encoded,
 // so no rendering can resurface it; a group under a matching key is masked
-// whole.
+// whole. The empty key is not a name — slog inlines empty-key groups — and is
+// ignored.
 func WithRedact(keys ...string) Option {
 	return func(c *config) {
 		for _, k := range keys {
+			if k == "" {
+				continue
+			}
+
 			c.redact[k] = struct{}{}
 		}
 	}

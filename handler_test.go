@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"maps"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -303,4 +304,86 @@ func decodeLine(t *testing.T, line []byte) map[string]any {
 	var m map[string]any
 	require.NoError(t, json.Unmarshal(line, &m))
 	return m
+}
+
+func TestHandlerCallSiteInlineGroupMemberShadowsContextAttr(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil)))
+
+	ctx := ContextWithAttrs(t.Context(), slog.String("request_id", "ctx"), slog.String("tenant", "acme"))
+	log.InfoContext(ctx, "m", slog.Group("", slog.String("request_id", "call")))
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"request_id"`)),
+		"a call-site inline-group member lands at the top level and shadows like a direct attr")
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "call", got["request_id"])
+	assert.Equal(t, "acme", got["tenant"])
+}
+
+func TestHandlerContextInlineGroupMemberShadowedByCallSite(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil)))
+
+	ctx := ContextWithAttrs(t.Context(),
+		slog.Group("", slog.String("request_id", "ctx"), slog.String("tenant", "acme")))
+	log.InfoContext(ctx, "m", slog.String("request_id", "call"))
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"request_id"`)))
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "call", got["request_id"])
+	assert.Equal(t, "acme", got["tenant"], "only the shadowed member leaves the inline group")
+}
+
+func TestHandlerContextInlineGroupDroppedWhenFullyShadowed(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil))).With(slog.String("tenant", "bound"))
+
+	ctx := ContextWithAttrs(t.Context(),
+		slog.String("keep", "ctx"),
+		slog.Group("", slog.Group("", slog.String("request_id", "ctx")), slog.String("tenant", "ctx")))
+	log.InfoContext(ctx, "m", slog.String("request_id", "call"))
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"request_id"`)))
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"tenant"`)))
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "call", got["request_id"])
+	assert.Equal(t, "bound", got["tenant"])
+	assert.Equal(t, "ctx", got["keep"])
+}
+
+func TestHandlerContextInlineGroupMemberShadowedOnOptionsPath(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil), WithRedact("unused")))
+
+	ctx := ContextWithAttrs(t.Context(), slog.Group("", slog.String("request_id", "ctx")))
+	log.InfoContext(ctx, "m", slog.Group("", slog.String("request_id", "call")))
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"request_id"`)))
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "call", got["request_id"])
+}
+
+// consumingHandler exercises the slog.Handler contract clause that lets the
+// callee of WithAttrs modify the slice it was given.
+type consumingHandler struct{ slog.Handler }
+
+func (c consumingHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	next := c.Handler.WithAttrs(slices.Clone(attrs))
+	clear(attrs)
+
+	return consumingHandler{Handler: next}
+}
+
+func TestHandlerWithAttrsReadsKeysBeforeHandingOff(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(consumingHandler{Handler: slog.NewJSONHandler(&buf, nil)})).
+		With(slog.String("request_id", "bound"))
+
+	ctx := ContextWithAttrs(t.Context(), slog.String("request_id", "ctx"))
+	log.InfoContext(ctx, "hello")
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"request_id"`)),
+		"the bound keys must be recorded before the wrapped handler takes ownership of the slice")
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "bound", got["request_id"])
 }

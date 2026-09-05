@@ -36,23 +36,47 @@ func contextAttrs(ctx context.Context) []slog.Attr {
 	return ctxAttrs
 }
 
+// deduplicateAttrsByLast drops zero Attrs and, for every repeated key, all but
+// the last occurrence; the survivors keep their relative order. The empty key
+// is not a name: slog inlines an empty-key group, so its members compete by
+// key like their siblings and the group keeps only the winning ones, while an
+// empty-key attr of another kind passes through untouched.
 func deduplicateAttrsByLast(attrs []slog.Attr) []slog.Attr {
 	if len(attrs) == 0 {
 		return attrs
 	}
 
 	seen := make(map[string]struct{}, len(attrs))
-	stack := make([]slog.Attr, 0, len(attrs))
 
+	stack := dedupBackward(attrs, seen, make([]slog.Attr, 0, len(attrs)))
+	slices.Reverse(stack)
+
+	return stack
+}
+
+// dedupBackward appends the survivors of attrs to stack in reverse order,
+// recording their keys in seen. A nested inline group is rebuilt from its own
+// survivors and dropped when none remain.
+func dedupBackward(attrs []slog.Attr, seen map[string]struct{}, stack []slog.Attr) []slog.Attr {
 	for _, attr := range slices.Backward(attrs) {
 		if attr.Equal(slog.Attr{}) {
 			continue // a zero Attr carries nothing; handlers discard it anyway
 		}
 
-		// The empty key is not a real name — slog inlines empty-key groups —
-		// so such attrs accumulate instead of shadowing each other.
 		if attr.Key == "" {
-			stack = append(stack, attr)
+			if attr.Value.Kind() != slog.KindGroup {
+				stack = append(stack, attr)
+
+				continue
+			}
+
+			members := dedupBackward(attr.Value.Group(), seen, nil)
+			if len(members) == 0 {
+				continue
+			}
+
+			slices.Reverse(members)
+			stack = append(stack, slog.Attr{Value: slog.GroupValue(members...)})
 
 			continue
 		}
@@ -64,8 +88,6 @@ func deduplicateAttrsByLast(attrs []slog.Attr) []slog.Attr {
 		seen[attr.Key] = struct{}{}
 		stack = append(stack, attr)
 	}
-
-	slices.Reverse(stack)
 
 	return stack
 }

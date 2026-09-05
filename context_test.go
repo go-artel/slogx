@@ -137,3 +137,40 @@ func TestContextWithAttrsNoArgsOnEmptyContext(t *testing.T) {
 
 	assert.Empty(t, ContextAttrs(ctx))
 }
+
+func TestContextWithAttrsInlineGroupMemberOverridesEarlierKey(t *testing.T) {
+	ctx := ContextWithAttrs(t.Context(), slog.String("request_id", "a"), slog.String("tenant", "acme"))
+	ctx = ContextWithAttrs(ctx, slog.Group("", slog.String("request_id", "b")))
+
+	assert.Equal(t, []slog.Attr{
+		slog.String("tenant", "acme"),
+		slog.Group("", slog.String("request_id", "b")),
+	}, ContextAttrs(ctx), "an inline-group member lands at the top level and overrides like a direct attr")
+}
+
+func TestContextWithAttrsLaterKeyOverridesInlineGroupMember(t *testing.T) {
+	ctx := ContextWithAttrs(t.Context(),
+		slog.Group("", slog.String("request_id", "a"), slog.String("tenant", "acme")))
+	ctx = ContextWithAttrs(ctx, slog.String("request_id", "b"))
+
+	assert.Equal(t, []slog.Attr{
+		slog.Group("", slog.String("tenant", "acme")),
+		slog.String("request_id", "b"),
+	}, ContextAttrs(ctx), "the group keeps only its surviving members")
+}
+
+func TestContextWithAttrsDropsFullyOverriddenInlineGroup(t *testing.T) {
+	ctx := ContextWithAttrs(t.Context(), slog.Group("", slog.Group("", slog.String("request_id", "a"))))
+	ctx = ContextWithAttrs(ctx, slog.String("request_id", "b"))
+
+	assert.Equal(t, []slog.Attr{slog.String("request_id", "b")}, ContextAttrs(ctx),
+		"an inline group with no surviving members is dropped, nested ones included")
+}
+
+func TestContextWithAttrsKeepsEmptyKeyNonGroup(t *testing.T) {
+	ctx := ContextWithAttrs(t.Context(), slog.String("", "first"))
+	ctx = ContextWithAttrs(ctx, slog.String("", "second"))
+
+	assert.Equal(t, []slog.Attr{slog.String("", "first"), slog.String("", "second")}, ContextAttrs(ctx),
+		"an empty-key scalar is not a name and never shadows")
+}

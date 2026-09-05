@@ -344,3 +344,28 @@ func TestSecretRendersMasked(t *testing.T) {
 	assert.Equal(t, "***", got["password"])
 	assert.NotContains(t, buf.String(), "hunter2")
 }
+
+func TestWithCodecPanicsOnNilFunc(t *testing.T) {
+	assert.PanicsWithValue(t, "slogx: WithCodec[string]: nil encode function", func() {
+		WithCodec[string](nil)
+	}, "a kind codec must fail at construction, not on the first matching attr")
+
+	assert.PanicsWithValue(t, "slogx: WithCodec[slogx.deviceID]: nil encode function", func() {
+		WithCodec[deviceID](nil)
+	}, "a type codec must fail at construction, not on the first matching attr")
+}
+
+func TestWithRedactIgnoresEmptyKey(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil), WithRedact("", "password", "password")))
+
+	log.InfoContext(t.Context(), "login",
+		Error(nil),
+		slog.Group("", slog.String("user", "bob")),
+		slog.String("password", "hunter2"))
+
+	assert.NotContains(t, buf.String(), `"":`, "neither the zero Attr nor the inline group turns into a masked leaf")
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "bob", got["user"], "the inline group's members still land at the top level")
+	assert.Equal(t, "***", got["password"])
+}

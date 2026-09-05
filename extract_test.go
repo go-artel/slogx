@@ -172,3 +172,48 @@ func TestWithExtractorDoesNotMutateContextAttrs(t *testing.T) {
 	assert.Len(t, attrs, 1, "the stored context slice must stay untouched by extraction")
 	assert.Equal(t, "tenant", attrs[0].Key)
 }
+
+func TestWithExtractorInlineGroupMemberShadowedByCallSite(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil),
+		WithExtractor(func(context.Context) []slog.Attr {
+			return []slog.Attr{slog.Group("", slog.String("trace_id", "ext"), slog.String("span_id", "s1"))}
+		})))
+
+	log.InfoContext(t.Context(), "hello", slog.String("trace_id", "call"))
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"trace_id"`)))
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "call", got["trace_id"])
+	assert.Equal(t, "s1", got["span_id"])
+}
+
+func TestWithExtractorInlineGroupMemberWinsOverContextAttr(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil),
+		WithExtractor(func(context.Context) []slog.Attr {
+			return []slog.Attr{slog.Group("", slog.String("trace_id", "ext"))}
+		})))
+
+	ctx := ContextWithAttrs(t.Context(), slog.String("trace_id", "ctx"))
+	log.InfoContext(ctx, "hello")
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"trace_id"`)))
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "ext", got["trace_id"])
+}
+
+func TestWithExtractorWinsOverContextInlineGroupMember(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil),
+		WithExtractor(func(context.Context) []slog.Attr {
+			return []slog.Attr{slog.String("trace_id", "ext")}
+		})))
+
+	ctx := ContextWithAttrs(t.Context(), slog.Group("", slog.String("trace_id", "ctx")))
+	log.InfoContext(ctx, "hello")
+
+	assert.Equal(t, 1, bytes.Count(buf.Bytes(), []byte(`"trace_id"`)))
+	got := decodeLine(t, buf.Bytes())
+	assert.Equal(t, "ext", got["trace_id"])
+}

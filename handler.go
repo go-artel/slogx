@@ -130,8 +130,9 @@ func (h *Handler) enrich(ctx context.Context) []slog.Attr {
 }
 
 // mergeDistinct appends extracted to attrs when no dedup work is needed — no
-// zero Attrs and no duplicate keys within extracted or across the two slices.
-// The append never writes into either input's backing array.
+// zero Attrs, no inline groups whose members would need member-wise dedup, and
+// no duplicate keys within extracted or across the two slices. The append
+// never writes into either input's backing array.
 func mergeDistinct(attrs, extracted []slog.Attr) ([]slog.Attr, bool) {
 	for i, e := range extracted {
 		if e.Equal(slog.Attr{}) {
@@ -139,19 +140,15 @@ func mergeDistinct(attrs, extracted []slog.Attr) ([]slog.Attr, bool) {
 		}
 
 		if e.Key == "" {
+			if e.Value.Kind() == slog.KindGroup {
+				return nil, false
+			}
+
 			continue
 		}
 
-		for _, a := range attrs {
-			if a.Key == e.Key {
-				return nil, false
-			}
-		}
-
-		for _, prev := range extracted[:i] {
-			if prev.Key == e.Key {
-				return nil, false
-			}
+		if bindsKey(attrs, e.Key) || bindsKey(extracted[:i], e.Key) {
+			return nil, false
 		}
 	}
 
@@ -160,8 +157,10 @@ func mergeDistinct(attrs, extracted []slog.Attr) ([]slog.Attr, bool) {
 
 // notShadowed returns the context attributes whose keys neither the record
 // nor the bound set carries: an explicit attribute — call-site or Logger.With
-// — wins over the context-carried value under the same key. Empty-key attrs
-// (inline groups) never shadow.
+// — wins over the context-carried value under the same key. Members of inline
+// (empty-key) groups land at the same level as their siblings, so they shadow
+// and are shadowed like direct attributes; an inline group loses only its
+// shadowed members.
 func notShadowed(attrs []slog.Attr, rec slog.Record, bound []string) []slog.Attr {
 	if len(attrs) == 0 || (rec.NumAttrs() == 0 && len(bound) == 0) {
 		return attrs
@@ -169,10 +168,7 @@ func notShadowed(attrs []slog.Attr, rec slog.Record, bound []string) []slog.Attr
 
 	keys := make(map[string]struct{}, rec.NumAttrs()+len(bound))
 	rec.Attrs(func(a slog.Attr) bool {
-		if a.Key != "" {
-			keys[a.Key] = struct{}{}
-		}
-
+		collectKeys(keys, a)
 		return true
 	})
 	for _, k := range bound {
@@ -182,24 +178,102 @@ func notShadowed(attrs []slog.Attr, rec slog.Record, bound []string) []slog.Attr
 	// In the common case no key collides and attrs passes through untouched;
 	// the filtered copy is allocated only on the first shadowed attr.
 	for i, a := range attrs {
-		if _, ok := keys[a.Key]; !ok || a.Key == "" {
+		first, keep, changed := unshadowed(a, keys)
+		if !changed {
 			continue
 		}
 
-		kept := make([]slog.Attr, i, len(attrs)-1)
+		kept := make([]slog.Attr, i, len(attrs))
 		copy(kept, attrs[:i])
-		for _, rest := range attrs[i+1:] {
-			if _, ok := keys[rest.Key]; ok && rest.Key != "" {
-				continue
-			}
+		if keep {
+			kept = append(kept, first)
+		}
 
-			kept = append(kept, rest)
+		for _, rest := range attrs[i+1:] {
+			if out, keep, _ := unshadowed(rest, keys); keep {
+				kept = append(kept, out)
+			}
 		}
 
 		return kept
 	}
 
 	return attrs
+}
+
+// unshadowed strips from a whatever keys shadows: a itself when its key is
+// listed, or the listed members of an inline group. keep reports whether
+// anything remains, changed whether a differs from the result.
+func unshadowed(a slog.Attr, keys map[string]struct{}) (out slog.Attr, keep, changed bool) {
+	if a.Key != "" {
+		_, shadowed := keys[a.Key]
+
+		return a, !shadowed, shadowed
+	}
+
+	if a.Value.Kind() != slog.KindGroup {
+		return a, true, false
+	}
+
+	members := a.Value.Group()
+
+	var kept []slog.Attr
+	for i, m := range members {
+		m, keepMember, memberChanged := unshadowed(m, keys)
+		if memberChanged && kept == nil {
+			kept = make([]slog.Attr, i, len(members))
+			copy(kept, members[:i])
+		}
+
+		if kept != nil && keepMember {
+			kept = append(kept, m)
+		}
+	}
+
+	switch {
+	case kept == nil:
+		return a, true, false
+	case len(kept) == 0:
+		return a, false, true
+	default:
+		return slog.Attr{Value: slog.GroupValue(kept...)}, true, true
+	}
+}
+
+// collectKeys adds the keys a contributes at its own level: its key, or the
+// keys of its members when a is an inline (empty-key) group.
+func collectKeys(keys map[string]struct{}, a slog.Attr) {
+	if a.Key != "" {
+		keys[a.Key] = struct{}{}
+
+		return
+	}
+
+	if a.Value.Kind() == slog.KindGroup {
+		for _, m := range a.Value.Group() {
+			collectKeys(keys, m)
+		}
+	}
+}
+
+// bindsKey reports whether attrs carries key at its own level, looking through
+// inline (empty-key) groups whose members land at the same level.
+func bindsKey(attrs []slog.Attr, key string) bool {
+	for _, a := range attrs {
+		if attrBindsKey(a, key) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func attrBindsKey(a slog.Attr, key string) bool {
+	if a.Key == key {
+		return true
+	}
+
+	return a.Key == "" && a.Value.Kind() == slog.KindGroup && bindsKey(a.Value.Group(), key)
 }
 
 // WithAttrs returns a Handler whose wrapped handler binds the given
@@ -214,7 +288,11 @@ func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 		attrs = h.cfg.applyAll(attrs)
 	}
 
-	return &Handler{next: h.next.WithAttrs(attrs), cfg: h.cfg, bound: appendKeys(h.bound, attrs)}
+	// The wrapped handler owns attrs once handed over and may modify it, so
+	// the keys are read first.
+	bound := appendKeys(h.bound, attrs)
+
+	return &Handler{next: h.next.WithAttrs(attrs), cfg: h.cfg, bound: bound}
 }
 
 // appendKeys returns keys extended with the non-empty keys of attrs, sharing
